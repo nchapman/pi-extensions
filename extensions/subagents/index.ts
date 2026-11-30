@@ -9,8 +9,8 @@
  * stays off, so the default child remains fully isolated and deterministic,
  * while an agent can be granted capabilities like ssh_bash or gateway
  * providers. The parent sees only the child's final text, so every task must
- * carry its own context. The child binary matches the
- * parent's (pi-bolt spawns pi-bolt; PI_SUBAGENT_BIN overrides). Runs are
+ * carry its own context. The child binary defaults to `pi` (`PI_SUBAGENT_BIN`
+ * overrides). Runs are
  * bounded by a hard timeout (PI_SUBAGENT_TIMEOUT_MS) plus an idle watchdog
  * (PI_SUBAGENT_IDLE_TIMEOUT_MS, on by default at 5 minutes) that kills a
  * child whose LLM request has gone silent — tool executions exempt, since

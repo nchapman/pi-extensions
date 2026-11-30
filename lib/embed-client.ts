@@ -2,8 +2,8 @@
  * Embed client — the parent-side handle to the embed worker child.
  *
  * The worker runs under a real JS runtime resolved by `resolveWorkerRuntime`:
- * stock pi's own interpreter (Node/Bun), or a PATH/managed node when the
- * agent itself is an ahead-of-time binary (pi-bolt) that cannot run scripts.
+ * pi's own interpreter (Node/Bun), or a PATH/managed node when `process.execPath`
+ * is a standalone binary that cannot run scripts.
  *
  * Owns the child's lifecycle and the JSONL protocol. Every request is
  * fail-open: timeouts, child death, and protocol errors resolve `undefined`
@@ -41,12 +41,10 @@ const DOC_PREFIX = "Document: ";
 
 /**
  * Resolve the interpreter that runs the embed worker (standalone TypeScript,
- * no relative imports — by design). Under stock pi, `process.execPath` *is* a
+ * no relative imports — by design). Normally `process.execPath` *is* a
  * real JS runtime (Node via pi's managed launcher, or Bun) and runs it
- * directly. Under an ahead-of-time agent binary such as pi-bolt, `execPath`
- * is the agent itself, which has no script mode — so a runtime is found:
- * PATH `node` first, then stock pi's managed node (present whenever stock pi
- * is installed alongside), then PATH `bun`. Nothing resolves → `execPath`,
+ * directly. If `execPath` is a standalone binary without script mode, a
+ * runtime is found: PATH `node` first, then pi's managed node, then PATH `bun`. Nothing resolves → `execPath`,
  * preserving the old behavior in unknown environments; that spawn fails and
  * the client fails open (one notice, lexical-only search). `PI_RECALL_WORKER_BIN`
  * overrides the whole chain (it must run TS: node ≥ 22.18 or bun).
