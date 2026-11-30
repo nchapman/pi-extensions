@@ -746,12 +746,12 @@ export function createTaskRegistry(deps: TaskDeps = {}): TaskRegistry {
 }
 
 /**
- * Session-shared handle to the registry the subagents extension registers.
+ * Session-shared handle to the registry the superbash extension registers.
  *
  * Why a holder rather than a direct import: each extension file registers
- * independently, and goal's settle check needs "are background tasks running?"
- * without depending on the subagents module (or its agents-dir loading). The
- * holder is written once at subagents registration and read lazily per event,
+ * independently, and sibling extensions (`subagents`, `sshbash`, `goal`) need
+ * the live registry without depending on the superbash extension entry. The
+ * holder is written once at superbash registration and read lazily per event,
  * so a /reload (new registry) is picked up without re-registration order
  * mattering. Readers must treat `undefined` as "no background work" —
  * fail-open, never stall the reader on a missing writer.
@@ -1095,7 +1095,7 @@ export function publishSharedTaskRegistry(registry: TaskRegistry): void {
   sharedHolder().current = registry;
 }
 
-/** The session's live task registry, if the subagents extension has registered one. */
+/** The session's live task registry, if the superbash extension has registered one. */
 export function getSharedTaskRegistry(): TaskRegistry | undefined {
   return sharedHolder().current;
 }
@@ -1351,7 +1351,7 @@ export function createBashTool(
     prepare?: (params: BashToolCallParams) => BashCallContext;
     /** Test seam and overrides for the persistent-background spawn.
      *  localOperations: declare that an injected `operations` seam still runs
-     *  commands on the local host (the subagents wiring harness) — persistence
+     *  commands on the local host (the superbash wiring harness) — persistence
      *  stays available for such tools; other injections are refused. */
     persistent?: {
       shell?: string;
@@ -1520,7 +1520,7 @@ Timeout is in seconds, optional, no default — a command without a timeout runs
       const taskHead = prep.head ?? bashCommandHead(command);
       // Registry resolution happens before the inline leg because the default
       // mode (auto) needs the answer: without a registry (a vendored ssh_bash
-      // without subagents, say) auto degrades to a plain inline run — the
+      // without superbash, say) auto degrades to a plain inline run — the
       // command still executes and returns inline, only promotion is lost, so
       // a standalone tool stays usable (fail-open, documented here). Explicit
       // background stays a loud error: it cannot honor its contract (a task id

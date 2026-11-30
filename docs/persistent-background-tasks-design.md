@@ -6,9 +6,9 @@ against pi 1.3.0's dist (pi's kill paths genuinely cannot reach an untracked
 spawn; shutdown always precedes the new runtime's start; a steer delivered
 while idle starts a real turn). The implementation lives in
 `lib/persistent-bash.ts` (pure core), `lib/superbash.ts` (`persist` path +
-`resumePersistedTasks`), and `extensions/subagents/index.ts` (session_start /
-session_shutdown wiring); tests in `tests/persistent-bash.test.ts`,
-`tests/superbash.test.ts`, and `tests/subagents.test.ts` exercise the real
+`resumePersistedTasks`), and `extensions/superbash/index.ts` (session_start /
+session_shutdown wiring); tests in `tests/persistent-bash.test.ts` and
+`tests/superbash.test.ts` exercise the real
 wrapper and real process spawns. The "explicitly not now" section at the end
 remains the deferred list.
 
@@ -39,7 +39,7 @@ mechanisms, each of which the design must address or accept:
    those register the pid with pi's kill list. (Verified: every core kill path
    receives only tracked pids; a child pi never spawned is unreachable — including
    TUI suspend's `kill(0, SIGTSTP)`, which targets pi's own group.)
-2. **We kill on every shutdown reason.** `extensions/subagents/index.ts`
+2. **We kill on every shutdown reason.** `extensions/superbash/index.ts`
    `session_shutdown` → `registry.killAll()` for quit, reload, new, resume, and
    fork alike. **Consequence:** the registry must learn to spare persistent tasks,
    and the shutdown notice must say what was spared.
@@ -303,10 +303,10 @@ pure logic exported from the new module so vitest covers it directly, boundaries
    deadline (status-first polling), detach handle wiring (listener removal,
    interval clear, `handedOff` no-op guard), notice text, settle cleanup. Tests
    in `tests/superbash.test.ts`.
-4. **Wiring in `extensions/subagents/index.ts`.** Non-blocking fail-open scan at
+4. **Wiring in `extensions/superbash/index.ts`.** Non-blocking fail-open scan at
    `session_start` (every reason; shared-dir fork semantics as documented),
    detach-spare at `session_shutdown` + notify wording. Tests in
-   `tests/subagents.test.ts` driving `registerSubagentsExtension` with the fake
+   `tests/superbash.test.ts` driving `registerSuperbashExtension` with the fake
    pi.
 5. **Docs.** Update the `superbash.ts` and `index.ts` header comments (the
    session-scoped cut becomes: subagents session-scoped, bash opt-in persistent),

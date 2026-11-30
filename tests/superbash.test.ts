@@ -28,6 +28,7 @@ import {
   formatReminderWake,
   formatSubagentWake,
   formatBashWake,
+  getSharedTaskRegistry,
   isWakeMessage,
   logProgressFor,
   MAX_TIMEOUT_MS,
@@ -54,6 +55,7 @@ import {
   type KillOutcome,
   type PersistentTaskMeta,
 } from "../lib/persistent-bash";
+import { registerSuperbashExtension } from "../extensions/superbash";
 
 /** First content block of these tools' results is always text. */
 const textOf = (r: { content: readonly unknown[] }): string => (r.content[0] as { text: string }).text;
@@ -3536,4 +3538,258 @@ describe("resumePersistedTasks (real)", () => {
     expect(rt.registry.running()).toHaveLength(0);
     expect(rt.sendUserMessage).not.toHaveBeenCalled();
   });
+});
+
+describe("registerSuperbashExtension (full wiring)", () => {
+  interface WiredTool {
+    name: string;
+    description?: string;
+    execute: (id: string, params: unknown, signal?: AbortSignal, onUpdate?: unknown, ctx?: unknown) => Promise<unknown>;
+  }
+
+  /** Minimal bash operations fake: enough surface for the bash tool's wiring path. */
+  function wireBgOps() {
+    let onData: ((chunk: Buffer) => void) | undefined;
+    let resolve: ((r: { exitCode: number | null }) => void) | undefined;
+    const fake = {
+      aborted: false,
+      exec: (
+        _command: string,
+        _cwd: string,
+        { onData: d, signal }: { onData: (c: Buffer) => void; signal?: AbortSignal },
+      ) => {
+        onData = d;
+        return new Promise((res, rej) => {
+          resolve = res;
+          // pi's local ops kill the tree and reject with "aborted" on signal.
+          signal?.addEventListener(
+            "abort",
+            () => {
+              fake.aborted = true;
+              rej(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+      },
+      emit: (chunk: string) => onData?.(Buffer.from(chunk)),
+      exit: (code: number | null) => resolve?.({ exitCode: code }),
+    };
+    return fake;
+  }
+  type WireBgOps = ReturnType<typeof wireBgOps>;
+
+  function wireUp() {
+    const handlers = new Map<string, Array<(event?: unknown, ctx?: unknown) => void>>();
+    const sendUserMessage = vi.fn();
+    const notify = vi.fn();
+    const setStatus = vi.fn();
+    const tools = new Map<string, WiredTool>();
+    const commands = new Set<string>();
+    const bgOps: WireBgOps[] = [];
+    const pi = {
+      registerTool: (t: WiredTool) => tools.set(t.name, t),
+      registerCommand: (name: string) => commands.add(name),
+      sendUserMessage,
+      on: (event: string, handler: (event?: unknown, ctx?: unknown) => void) => {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+    };
+    const emit = (event: string, payload?: unknown, ctx?: unknown) => {
+      for (const h of handlers.get(event) ?? []) h(payload, ctx);
+    };
+    const registry = registerSuperbashExtension(pi as never, {
+      bgOperations: (() => {
+        const ops = wireBgOps();
+        bgOps.push(ops);
+        return ops;
+      }) as never,
+    });
+    emit("session_start", undefined, {
+      ui: { notify, setStatus },
+      sessionManager: { getSessionId: () => "superbash-wire-test", getSessionDir: () => undefined },
+    });
+    return { emit, sendUserMessage, notify, setStatus, tools, commands, bgOps, registry };
+  }
+
+  it("registers bash, task management tools, and /tasks (and no subagent tools)", () => {
+    const wired = wireUp();
+    expect([...wired.tools.keys()].sort()).toEqual(["bash", "task", "task_kill", "task_remind"]);
+    expect([...wired.commands]).toEqual(["tasks"]);
+  });
+
+  it("publishes its registry for cross-extension readers, and re-registration replaces it", () => {
+    const first = wireUp();
+    const published = getSharedTaskRegistry();
+    expect(published).toBe(first.registry);
+    const id = published!.adopt({ name: "gpu", kind: "bash", kill: () => {} });
+    expect(published!.isRunning(id)).toBe(true);
+
+    // A re-registration (reload, session replacement) publishes the fresh
+    // registry — readers must never keep deferring on a dead one.
+    const second = wireUp();
+    expect(getSharedTaskRegistry()).toBe(second.registry);
+    expect(getSharedTaskRegistry()).not.toBe(published);
+    expect(published!.isRunning(id)).toBe(true);
+  });
+
+  it("wires daemon: true and PI_BG_CHECK_IN_MS end to end: no hold, no check-in, and the idle floor from the env knob", async () => {
+    vi.stubEnv("PI_BG_CHECK_IN_MS", "60000"); // read at registration (description) and per arm (registry)
+    try {
+      const wired = wireUp();
+      const published = getSharedTaskRegistry()!;
+      expect(published.checkInIdleMs()).toBe(60_000);
+      const ctx = { sessionManager: { getSessionDir: () => undefined } };
+      const dev = (await wired.tools
+        .get("bash")!
+        .execute("1", { command: "npm run dev", daemon: true }, undefined, undefined, ctx)) as {
+        details: { id: string };
+      };
+      expect(published.get(dev.details.id)).toMatchObject({ daemon: true, state: "running" });
+      expect(published.waiting()).toEqual([]); // not in flight
+      expect(published.reminderFor(dev.details.id)).toBeUndefined(); // no check-ins
+      expect(wired.setStatus).toHaveBeenLastCalledWith("bg", "1 daemon");
+
+      // A regular background command alongside it is watched: the idle check-in
+      // comes from the knob, and the tool's description states it.
+      const plain = (await wired.tools
+        .get("bash")!
+        .execute("2", { command: "sleep 30", wait: "background" }, undefined, undefined, ctx)) as {
+        details: { id: string };
+      };
+      expect(published.reminderFor(plain.details.id)).toMatchObject({ ms: 60_000, automatic: true });
+      expect(published.waiting().map((t) => t.id)).toEqual([plain.details.id]);
+      expect(wired.setStatus).toHaveBeenLastCalledWith("bg", "1 running, 1 daemon");
+      expect(wired.tools.get("bash")!.description).toContain("for 1m");
+
+      wired.emit("session_shutdown", { reason: "quit" }); // test cleanup: kills both, withdraws the timer
+      expect(published.reminders()).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("delivers bash-task wakes as steering so a busy or sleep-polling model receives them", async () => {
+    const wired = wireUp();
+    await wired.tools
+      .get("bash")!
+      .execute("1", { command: "just check 2>&1", wait: "background" }, undefined, undefined, {
+        sessionManager: { getSessionDir: () => undefined },
+      });
+
+    wired.bgOps[0].emit("ok\n");
+    wired.bgOps[0].exit(0);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(wired.sendUserMessage).toHaveBeenCalledTimes(1);
+    const [text, options] = wired.sendUserMessage.mock.calls[0] as [string, { deliverAs?: string }];
+    expect(text).toContain("[background] bash");
+    expect(options?.deliverAs).toBe("steer");
+  });
+
+  it("kills running bash tasks on session replacement and explains the lost wake", async () => {
+    const wired = wireUp();
+    const result = (await wired.tools
+      .get("bash")!
+      .execute("1", { command: "sleep 60", wait: "background" }, undefined, undefined, {
+        sessionManager: { getSessionDir: () => undefined },
+      })) as { details: { id: string } };
+    expect(result.details.id).toMatch(/^t-/);
+    expect(wired.bgOps[0].aborted).toBe(false);
+
+    wired.emit("session_shutdown", { reason: "fork" });
+    await new Promise((r) => setTimeout(r, 10)); // killAll marks killed, then close lands
+    expect(wired.bgOps[0].aborted).toBe(true);
+    expect(wired.sendUserMessage).not.toHaveBeenCalled(); // killed tasks never wake
+    expect(wired.notify).toHaveBeenCalledWith(expect.stringContaining("killed 1"), "warning");
+    expect(wired.notify).toHaveBeenCalledWith(expect.stringContaining("results will not arrive"), "warning");
+  });
+
+  it("stays silent on quit and reload shutdowns", async () => {
+    const wired = wireUp();
+    await wired.tools.get("bash")!.execute("1", { command: "sleep 60", wait: "background" }, undefined, undefined, {
+      sessionManager: { getSessionDir: () => undefined },
+    });
+
+    wired.emit("session_shutdown", { reason: "quit" });
+    expect(wired.bgOps[0].aborted).toBe(true);
+    expect(wired.notify).not.toHaveBeenCalled();
+  });
+
+  it("notifies when task_kill stops a running task", async () => {
+    const wired = wireUp();
+    const started = (await wired.tools
+      .get("bash")!
+      .execute("1", { command: "sleep 60", wait: "background" }, undefined, undefined, {
+        sessionManager: { getSessionDir: () => undefined },
+      })) as { details: { id: string } };
+    await wired.tools.get("task_kill")!.execute("2", { id: started.details.id });
+    expect(wired.bgOps[0].aborted).toBe(true);
+    expect(wired.notify).toHaveBeenCalledWith(`Background task killed: ${started.details.id}`, "warning");
+  });
+
+  it("spares persistent bash tasks on shutdown, notifying instead of killing", async () => {
+    const wired = wireUp();
+    const dir = mkdtempSync(join(tmpdir(), "pb-wire-spare-"));
+    const result = (await wired.tools
+      .get("bash")!
+      .execute("1", { command: "sleep 30", wait: "background", persist: true }, undefined, undefined, {
+        sessionManager: { getSessionDir: () => dir },
+      })) as { details: { id: string } };
+    const id = result.details.id;
+    let meta: ReturnType<typeof readTaskMeta>;
+    try {
+      wired.emit("session_shutdown", { reason: "quit" });
+      meta = readTaskMeta(dir, id);
+      expect(meta).toBeDefined(); // the disk state is the single owner now
+      expect(isProcessAlive(meta!.pid)).toBe(true); // spared, not killed
+      expect(wired.notify).toHaveBeenCalledWith(
+        "1 persistent background task keeps running across this restart.",
+        "info",
+      );
+      expect(wired.notify).not.toHaveBeenCalledWith(expect.stringContaining("killed 1"), "warning");
+      expect(wired.sendUserMessage).not.toHaveBeenCalled(); // detach means no wake from this runtime
+    } finally {
+      meta = meta ?? readTaskMeta(dir, id);
+      if (meta) {
+        await killPersistedTask(meta, dir); // cross-restart kill path
+        // Force-kill backstop: killPersistedTask alone can no-op when ps is
+        // unavailable, and this test must never leak its detached sleep.
+        try {
+          if (isProcessAlive(meta.pid)) process.kill(-meta.pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+    await vi.waitFor(() => expect(isProcessAlive(meta!.pid)).toBe(false), { timeout: 5_000 });
+  }, 15_000);
+
+  it("resumes durable tasks on session start: a finished task wakes through the steer channel", async () => {
+    const wired = wireUp();
+    const dir = mkdtempSync(join(tmpdir(), "pb-wire-resume-"));
+    mkdirSync(join(dir, "tasks"), { recursive: true });
+    const meta = {
+      version: 1 as const,
+      id: "twireresume",
+      command: "echo wire-resume-out",
+      pid: 4_194_304, // beyond pid_max: dead, so the scan settles it
+      startedAt: Date.now() - 60_000,
+      cwd: process.cwd(),
+    };
+    writeTaskMeta(dir, meta);
+    writeFileSync(taskStatusPath(dir, meta.id), "0");
+    writeFileSync(persistentLogPath(dir, meta.id), "wire-resume-out\n");
+
+    wired.emit("session_start", undefined, {
+      ui: { notify: wired.notify, setStatus: wired.setStatus },
+      sessionManager: { getSessionId: () => "superbash-wire-resume", getSessionDir: () => dir },
+    });
+    await vi.waitFor(() => expect(wired.sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+    const [text, options] = wired.sendUserMessage.mock.calls[0] as [string, { deliverAs?: string }];
+    expect(text).toContain("finished while pi was away");
+    expect(text).toContain("wire-resume-out");
+    expect(options?.deliverAs).toBe("steer");
+  }, 15_000);
 });

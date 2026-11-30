@@ -16,14 +16,14 @@
  * child whose LLM request has gone silent — tool executions exempt, since
  * silence there is healthy work. Children run on the agent's pinned model or
  * inherit the session's; thinking defaults to low (call param > agent file >
- * default; pi clamps per model). A shared task registry (lib/superbash)
- * powers backgrounding: `background: true` (or PI_SUBAGENT_BG_AFTER_MS)
- * hands the still-running child to the registry and returns a task id; the
- * result is delivered later as a steering wake — turn-boundary delivery that
- * sleep-polling can never beat — and session shutdown kills the orphans
- * (persistent bash tasks are the exception: they run detached with their
- * state on disk, so shutdown spares them and the next session's start scan
- * re-adopts or settles them — lib/superbash's resumePersistedTasks).
+ * default; pi clamps per model). Backgrounding uses the shared task registry
+ * published by the `superbash` extension (resolved lazily via
+ * `getSharedTaskRegistry()` so extension load order does not matter):
+ * `background: true` (or PI_SUBAGENT_BG_AFTER_MS) hands the still-running
+ * child to the registry and returns a task id, with the result delivered later
+ * as a steering wake. Without a registry (standalone `subagents` without
+ * `superbash`), `PI_SUBAGENT_BG_AFTER_MS` degrades to blocking and explicit
+ * `background: true` fails loudly.
  * Batch calls run with bounded concurrency (PI_SUBAGENT_CONCURRENCY) and sum
  * their per-child usage so cost accounting survives failures. Each agent
  * file also gets a `/name` command (pi built-ins take precedence).
@@ -37,25 +37,9 @@
  * - render.ts  what the user sees: tool-call and result rows
  */
 
-import { bindActivity } from "../../lib/activity";
 import { Type } from "typebox";
-import type { BashOperations, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-  type AdoptedHandle,
-  type TaskRegistry,
-  createBashTool,
-  createTaskKillTool,
-  createTaskRemindTool,
-  createTaskRegistry,
-  createTasksCommand,
-  createTaskTool,
-  parseBashBgAfterMs,
-  parseBgAfterMs,
-  parseBgCheckInMs,
-  parseWakeEnabled,
-  publishSharedTaskRegistry,
-  resumePersistedTasks,
-} from "../../lib/superbash";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { type AdoptedHandle, type TaskRegistry, getSharedTaskRegistry, parseBgAfterMs } from "../../lib/superbash";
 import {
   AGENTS_DIR,
   effectiveAgent,
@@ -118,8 +102,9 @@ export function registerSubagentTools(
   agentsDir: string = AGENTS_DIR,
   spawnFn: SpawnFn = defaultSpawn,
   preloadedAgents?: AgentDef[],
-  registry?: TaskRegistry,
+  registry?: TaskRegistry | (() => TaskRegistry | undefined),
 ): void {
+  const resolveRegistry = typeof registry === "function" ? registry : () => registry;
   const agents = preloadedAgents ?? loadAgents(agentsDir);
   // The description's agent list is fixed at registration, but execute
   // re-reads the directory so edited agent files take effect without
@@ -188,6 +173,19 @@ By default the call blocks until the subagent finishes — waiting on a tool cal
           isError: true,
         };
       }
+      const reg = resolveRegistry();
+      if (!reg && params.background) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Background execution unavailable (no task registry — load the superbash extension); omit background: true to wait inline.",
+            },
+          ],
+          details: { kind: "subagent" },
+          isError: true,
+        };
+      }
       const options: RunChildOptions = {
         timeoutMs: parseTimeoutMs(process.env),
         idleTimeoutMs: parseIdleTimeoutMs(process.env),
@@ -195,10 +193,10 @@ By default the call blocks until the subagent finishes — waiting on a tool cal
         signal,
         thinking: resolveChildThinking(params.thinking, agent.thinking),
       };
-      if (registry) {
+      if (reg) {
         options.adoptAfterMs = params.background ? 0 : parseBgAfterMs(process.env);
         options.onAdopted = (handle: AdoptedHandle<ChildRun>) =>
-          adoptSubagentTask(registry, agent.name, handle, ctx?.sessionManager?.getSessionDir());
+          adoptSubagentTask(reg, agent.name, handle, ctx?.sessionManager?.getSessionDir());
       }
       // Read per call so PI_SUBAGENT_EXTENSIONS changes apply live. A model
       // the child can't resolve retries once on the fallback (pinned ->
@@ -287,6 +285,19 @@ By default the call blocks until every subagent finishes — waiting on a tool c
           };
         }
       }
+      const reg = resolveRegistry();
+      if (!reg && params.tasks.some((t) => t.background)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Background execution unavailable (no task registry — load the superbash extension); omit background: true to wait inline.",
+            },
+          ],
+          details: { kind: "subagents" },
+          isError: true,
+        };
+      }
       const sessionDir = ctx?.sessionManager?.getSessionDir();
       const results = await runWithLimit(
         params.tasks.map((t) => () => {
@@ -297,10 +308,10 @@ By default the call blocks until every subagent finishes — waiting on a tool c
             signal,
             thinking: resolveChildThinking(t.thinking, agent.thinking),
           };
-          if (registry) {
+          if (reg) {
             options.adoptAfterMs = t.background ? 0 : parseBgAfterMs(process.env);
             options.onAdopted = (handle: AdoptedHandle<ChildRun>) =>
-              adoptSubagentTask(registry, agent.name, handle, sessionDir);
+              adoptSubagentTask(reg, agent.name, handle, sessionDir);
           }
           const plan = childModelPlan(agent.model, ctx?.model);
           return runChild(
@@ -353,118 +364,19 @@ By default the call blocks until every subagent finishes — waiting on a tool c
 }
 
 /** Register the extension against pi. Extracted from the default export so
- * tests can drive the full wiring — registry, tools, commands, lifecycle —
- * with a fake pi and injected spawn. */
+ * tests can drive the full wiring — tools, commands, and shared-registry
+ * lookup — with a fake pi and injected spawn. */
 export function registerSubagentsExtension(
   pi: ExtensionAPI,
-  opts: { agentsDir?: string; spawnFn?: SpawnFn; bgOperations?: () => BashOperations } = {},
+  opts: { agentsDir?: string; spawnFn?: SpawnFn; registry?: TaskRegistry | (() => TaskRegistry | undefined) } = {},
 ): void {
   const agentsDir = opts.agentsDir ?? AGENTS_DIR;
   const agents = loadAgents(agentsDir);
-  // UI channels arrive with the first event context; the wake channel is pi itself.
-  let ui: ExtensionContext["ui"] | undefined;
-  // Wakes steer in rather than follow up: a followUp message queues until the
-  // run ends, so a model that "waits" by calling tools — sleep-polling — can
-  // never receive it (delivery is turn-boundary-based, not time-based).
-  // Steering lands at the parent's next turn boundary, even mid-run: a busy
-  // model gets the result as its next message, and a sleep-polling model gets
-  // it the moment its sleep returns — the livelock is impossible by mechanism,
-  // not by instruction.
-  const steer = (text: string) => {
-    // The registry's deliver() and the resume path both swallow rejections —
-    // a rejected steer (session gone) must not become an unhandled rejection.
-    try {
-      const sent = pi.sendUserMessage(text, { deliverAs: "steer" }) as unknown;
-      if (sent != null && typeof (sent as { then?: unknown }).then === "function") {
-        void (sent as Promise<unknown>).catch(() => {});
-      }
-    } catch {
-      // a synchronous failure (session gone) must not surface on the wake path
-    }
-  };
-  const activity = bindActivity(pi, "background-tasks");
-  const registry = createTaskRegistry({
-    holdBusy: activity.hold,
-    sendUserMessage: steer,
-    notify: (message, level) => ui?.notify(message, level),
-    setStatus: (key, text) => ui?.setStatus(key, text),
-    wakeEnabled: parseWakeEnabled(process.env),
-    // Read per arm, like the bash tool's window: PI_BG_CHECK_IN_MS changes
-    // apply without a reload.
-    checkInIdleMs: () => parseBgCheckInMs(process.env),
-  });
-  // Cross-extension visibility (goal's settle check defers while tasks run):
-  // publish after creation so readers never see a half-built registry. A
-  // re-registration (reload, session replacement) publishes the new registry.
-  publishSharedTaskRegistry(registry);
-  pi.on("session_start", (_event, ctx) => {
-    ui = ctx.ui;
-    // Reconcile durable background tasks with this fresh runtime: finished
-    // ones wake with their outcome, expired ones die, live ones are re-adopted.
-    // Floating and fail-open — session start must never block on disk I/O, and
-    // the scan itself never throws (per-task failures are swallowed there).
-    const sessionDir = ctx?.sessionManager?.getSessionDir?.();
-    if (sessionDir) {
-      // The wake seam carries the resume-time notices (re-adopted,
-      // unverifiable); settled outcomes go through the registry's channels.
-      // Same PI_BG_WAKE gate as the registry: PI_BG_WAKE=0 silences every
-      // resume-time steer, not just the settled wakes — one turn per task at
-      // every session start is exactly what the knob turns off.
-      const wake = parseWakeEnabled(process.env) ? steer : undefined;
-      void resumePersistedTasks(registry, sessionDir, { wake }).catch(() => {});
-    }
-  });
-  pi.on("session_shutdown", (event) => {
-    // Every shutdown reason converges here — quit, reload, and session
-    // replacement (new/resume/fork): the registry and its children belong to
-    // the runtime being torn down, and an orphaned subagent burns tokens with
-    // nobody consuming the result. Replacement kills break the promised wake,
-    // so they say so; quit and reload need no explanation. Persistent bash
-    // tasks are the exception: they were spawned detached with their state on
-    // disk, so they are spared (handed off, not killed) — the next session's
-    // scan re-adopts or settles them.
-    const persistent = registry.running().filter((t) => t.persistent).length;
-    const killed = registry.killAll({ sparePersistent: true });
-    if (killed > 0 && (event.reason === "new" || event.reason === "resume" || event.reason === "fork")) {
-      ui?.notify(
-        `Background tasks killed (${event.reason}): killed ${killed}, their results will not arrive.`,
-        "warning",
-      );
-    }
-    if (persistent > 0) {
-      ui?.notify(
-        `${persistent} persistent background task${persistent === 1 ? "" : "s"} keep${persistent === 1 ? "s" : ""} running across this restart.`,
-        "info",
-      );
-    }
-  });
+  // Resolve the shared task registry lazily at execute time so extension load
+  // order does not matter (alphabetically `subagents` registers before
+  // `superbash`, and `/reload` republishes a fresh registry).
+  const registry = opts.registry ?? (() => getSharedTaskRegistry());
   registerSubagentTools(pi, agentsDir, opts.spawnFn ?? defaultSpawn, agents, registry);
-  // The unified bash tool replaces the built-in by name: wait defaults to
-  // auto — quick commands return inline, and one still running after the
-  // window promotes to this registry like a backgrounded subagent. Explicit
-  // wait: inline delegates to pi's own bash tool (the deliberate unbounded
-  // block); background adopts immediately. The wait window is read per call
-  // so PI_BASH_BG_AFTER_MS changes apply live. daemon: true registers a
-  // process that is not expected to exit as such — no activity hold, no
-  // check-ins, woken only on exit.
-  pi.registerTool(
-    createBashTool(registry, {
-      // bgOperations is a test harness faking pi's own LOCAL bash operations —
-      // declare it local so the persistence gate keeps passing under tests.
-      operations: opts.bgOperations?.(),
-      persistent: opts.bgOperations ? { localOperations: true } : undefined,
-      waitMs: () => parseBashBgAfterMs(process.env),
-      // For the description: the registry's interval, read the same way.
-      checkInIdleMs: () => parseBgCheckInMs(process.env),
-    }),
-  );
-  // Task management: peek (pull-based check-in), kill, and scheduled check-ins.
-  pi.registerTool(createTaskTool(registry));
-  pi.registerTool(
-    createTaskKillTool(registry, { onKilled: (id) => ui?.notify(`Background task killed: ${id}`, "warning") }),
-  );
-  pi.registerTool(createTaskRemindTool(registry));
-  pi.registerCommand("tasks", createTasksCommand(registry));
   registerCommandsForAgents(pi, agents);
 }
 
