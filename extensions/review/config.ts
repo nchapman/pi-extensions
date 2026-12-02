@@ -13,18 +13,18 @@ import path from "node:path";
 // Config
 // ---------------------------------------------------------------------------
 
-/** Default finder model — the value pick, not the recall pick.
- * muse-spark-1.3-contributor:off measured ~69% recall (67.7/71.0 across two
- * 10-PR runs) at $0.007/PR and ~29s/PR; deepseek-v4.1-flash:off remains the
- * recall pick at 80.6% but costs $0.047/PR and 326s/PR — override with
- * PI_REVIEW_MODEL when recall matters more than cost/latency. The `:off`
- * suffix is the measured arm for both — muse with thinking on was the slow
- * tier this default used to be written off over. pi's `provider/id:thinking`
+/** Default finder model — the qwen-token-plan pick ($0 marginal on the plan).
+ * `:low` is the floor here, not a tuning choice: this endpoint's catalog nulls
+ * `off`/`minimal` in thinkingLevelMap, so pi's clampThinkingLevel turns a
+ * requested `:off` into `low` (thinking stays on — verified against pi source).
+ * Prior measured arms were on opencode-go and do NOT transfer to this
+ * endpoint/model/thinking combo: muse-spark-1.3-contributor:off ~69% recall
+ * (67.7/71.0 across two 10-PR runs) @ $0.007/PR and ~29s/PR; deepseek-v4.1-flash:off
+ * 80.6% @ $0.047/PR and 326s/PR (diffOnly protocol, 2026-11). Recall on the qwen
+ * endpoint is unmeasured until eval:review is re-run. pi's `provider/id:thinking`
  * suffix means PI_REVIEW_MODEL and --model still override model and level
- * together. Numbers are diffOnly-protocol (2026-11); openai/gpt-6-luna
- * measured ~52% (default effort only — explicit :low/:medium hurt it).
- * Re-run npm run eval:review whenever this changes. */
-export const DEFAULT_REVIEW_MODEL = "opencode-go/muse-spark-1.3-contributor:off";
+ * together. Re-run npm run eval:review whenever this changes. */
+export const DEFAULT_REVIEW_MODEL = "qwen-token-plan/deepseek-v4.1-flash-1017:low";
 
 export interface ReviewConfig {
   /** Characters of diff per finder chunk (file-boundary aligned). */
