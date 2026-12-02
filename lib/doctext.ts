@@ -30,6 +30,11 @@
 //   * Source URLs are redacted (userinfo stripped, query values masked) before
 //     being echoed into tool output or errors, so presigned-URL tokens and
 //     embedded credentials are not duplicated into the transcript.
+//   * HTML is cleaned to body text via xberg's built-in preprocessing: local HTML
+//     files use htmlOptions.preprocessing, URL ingestion uses url.crawl.content
+//     (the fetched-document route ignores htmlOptions). Both run the Aggressive
+//     preset + removeNavigation/removeForms, plus chrome excludeSelectors for
+//     div-based sidebars that semantic nav removal misses.
 //
 // The engine is injected as `ExtractFn` so tests run against a hand-rolled fake —
 // no native binding, no network, no real documents. The structural Raw* types
@@ -39,7 +44,7 @@
 
 import os from "node:os";
 import path from "node:path";
-import type { BrowserMode, ExtractionConfig, UrlExtractionMode } from "@xberg-io/xberg";
+import type { BrowserMode, ExtractionConfig, PreprocessingPreset, UrlExtractionMode } from "@xberg-io/xberg";
 
 /** Output renderings xberg supports; markdown is the default (preserves structure). */
 export type OutputFormat = "plain" | "markdown" | "djot" | "html" | "json" | "doctags";
@@ -60,6 +65,31 @@ export const MAX_URL_TIMEOUT_MS = 120_000;
 export const MAX_SELECTED_PAGES = 2_000;
 /** Largest single span "a-b" we will expand, to bound a malicious range. */
 const MAX_RANGE_SPAN = 5_000;
+
+/**
+ * Common navigation/chrome selectors stripped from HTML so output centers on body
+ * text. Generic semantic elements plus a few MediaWiki ones (Wikipedia is a common
+ * target); unmatched selectors are harmless on other sites. xberg's built-in
+ * removeNavigation only catches semantic <nav>/<header>/<footer>, so div-based
+ * sidebars need these selectors.
+ */
+const CHROME_SELECTORS = [
+  "nav",
+  "header",
+  "footer",
+  "aside",
+  ".sidebar",
+  ".navigation",
+  ".navbox",
+  ".catlinks",
+  ".toc",
+  ".printfooter",
+  ".mw-jump-link",
+  "#mw-panel",
+  ".vector-header",
+  "#p-lang-btn",
+  "#footer",
+];
 
 export interface DoctextRequest {
   /** Local filesystem path or http(s) URL (raw; resolved against deps.cwd). */
@@ -326,6 +356,15 @@ export function buildConfig(req: DoctextRequest, env: Record<string, string | un
     // Per-page array enables page selection; content still holds the full text.
     pages: { extractPages: true, insertPageMarkers: false },
     pdfOptions: { extractTables: true, extractMetadata: true, readingOrder: true, extractImages: false },
+    // HTML body-text cleanup for LOCAL html files (the URL route uses url.crawl.content).
+    htmlOptions: {
+      preprocessing: {
+        enabled: true,
+        preset: "Aggressive" as PreprocessingPreset,
+        removeNavigation: true,
+        removeForms: true,
+      },
+    },
     securityLimits: {
       maxArchiveSize: Math.min(maxBytes * 4, 200 * 1024 * 1024),
       maxCompressionRatio: 100,
@@ -351,6 +390,14 @@ export function buildConfig(req: DoctextRequest, env: Record<string, string | un
         ssrf: { denyPrivate: true, schemeAllowlist: ["http", "https"] },
         // Pin the deny so CRAWLBERG_ALLOW_PRIVATE_NETWORK cannot silently lift it.
         ssrfDenyPrivateExplicit: true,
+        // HTML body-text cleanup for URL ingestion (htmlOptions.preprocessing does
+        // not apply to the fetched-document route; this ContentConfig does).
+        content: {
+          preprocessingPreset: "Aggressive",
+          removeNavigation: true,
+          removeForms: true,
+          excludeSelectors: [...CHROME_SELECTORS],
+        },
       },
     },
   };

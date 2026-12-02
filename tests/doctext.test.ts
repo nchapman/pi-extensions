@@ -160,6 +160,17 @@ describe("buildConfig", () => {
     expect((cfg.pages as Record<string, unknown>).extractPages).toBe(true);
     expect((cfg.securityLimits as Record<string, unknown>).maxNestingDepth).toBe(16);
   });
+  it("enables HTML body-text cleanup on both the local and URL routes", () => {
+    const cfg = buildConfig({ source: "https://x/a.html" }, {});
+    const hp = (cfg.htmlOptions as Record<string, unknown>).preprocessing as Record<string, unknown>;
+    expect(hp.enabled).toBe(true);
+    expect(hp.removeNavigation).toBe(true);
+    const crawl = (cfg.url as Record<string, unknown>).crawl as Record<string, unknown>;
+    const content = crawl.content as Record<string, unknown>;
+    expect(content.preprocessingPreset).toBe("Aggressive");
+    expect(content.removeNavigation).toBe(true);
+    expect(content.excludeSelectors as string[]).toContain("nav");
+  });
 });
 
 describe("summarizeResult", () => {
