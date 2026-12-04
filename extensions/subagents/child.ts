@@ -612,13 +612,18 @@ const PARTIAL_SALVAGE_MAX = 2000;
  *  before the kill the text was produced) labels staleness so the parent can
  *  discount old narration. Mutates the error message (the wake and the blocking
  *  error both surface it). */
-export function attachPartial(error: Error, lastText: string, ageMs?: number): void {
+export function attachPartial(
+  error: Error,
+  lastText: string,
+  ageMs?: number,
+  eventWord: "kill" | "exit" = "kill",
+): void {
   const partial = lastText.trim();
   if (!partial) return;
   const capped = partial.length > PARTIAL_SALVAGE_MAX ? `${partial.slice(0, PARTIAL_SALVAGE_MAX)}…` : partial;
   const age =
-    ageMs !== undefined ? ` (last assistant text, ${Math.max(0, Math.round(ageMs / 1000))}s before kill)` : "";
-  error.message += `\n\nPartial output before kill${age}:\n${capped}`;
+    ageMs !== undefined ? ` (last assistant text, ${Math.max(0, Math.round(ageMs / 1000))}s before ${eventWord})` : "";
+  error.message += `\n\nPartial output before ${eventWord}${age}:\n${capped}`;
 }
 
 /** The tool result when a child moves to the background: what happened, and
@@ -839,7 +844,7 @@ export function runChild(
             const text = extractAssistantText(event.message.content);
             if (text) {
               lastText = text;
-              progress.lastText = text;
+              progress.lastText = text.slice(0, PROGRESS_BLOCK_CAP);
               progress.lastTextAt = Date.now();
               // Partials have nowhere to go once the tool result returned (adoption).
               if (!adopted) {
@@ -1007,7 +1012,7 @@ export function runChild(
           const error = new Error(
             `Subagent "${agent.name}" exited with code ${code}: ${stderrBuf.slice(-500) || "no stderr"}${hint}`,
           );
-          attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
+          attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt, "exit");
           if (lastUsage) Object.assign(error, { usage: lastUsage });
           fail(error);
         }

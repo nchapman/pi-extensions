@@ -402,6 +402,17 @@ export function formatSubagentWake(
   return `${header}${body}`;
 }
 
+/** Read a task's progress without letting a throwing adopter escape into the
+ *  host event loop: reminder timers and listing/error paths run outside
+ *  deliver's try/catch, so a throw here would be an uncaught exception. */
+function readProgressSafe(task: BgTask): string | undefined {
+  try {
+    return task.progress?.();
+  } catch {
+    return undefined;
+  }
+}
+
 /** The wake message for a check-in on a task that is still running. An
  *  automatic one (idleIntervalMs) names its trigger and says when the next
  *  follows, so the model never arms a tighter check-in just to wait. */
@@ -421,7 +432,7 @@ export function formatReminderWake(
   // The wake must be content-bearing: a bare elapsed time is the only salient
   // number otherwise, and it reads as pressure — the observed 3m→1m check-in
   // escalation ended in killing a healthy run ~90s early.
-  const progress = task.progress?.() ?? (task.kind === "subagent" ? "no activity reported yet" : undefined);
+  const progress = readProgressSafe(task) ?? (task.kind === "subagent" ? "no activity reported yet" : undefined);
   const progressPart = progress ? `\n${progress}` : "";
   const again =
     idle !== undefined
@@ -2135,7 +2146,7 @@ export function describeRunningTasks(tasks: BgTask[], nowMs: number = Date.now()
       const marks = [t.persistent ? "persistent" : "", t.daemon ? "daemon" : ""].filter(Boolean);
       // Subagent progress is a non-consuming snapshot; bash progress consumes
       // the reminder channel's read offset, so the listing leaves bash alone.
-      const prog = t.kind === "subagent" ? t.progress?.() : undefined;
+      const prog = t.kind === "subagent" ? readProgressSafe(t) : undefined;
       return `${t.id} (${t.kind}${marks.length ? `, ${marks.join(", ")}` : ""}, ${formatDuration(nowMs - t.startedAt)}) ${t.name}${prog ? ` — ${prog}` : ""}`;
     })
     .join("\n");
@@ -2267,7 +2278,7 @@ Task ids come from bash (wait: background or auto), backgrounded subagents, or b
         : "the completion wake re-engages you";
       if (task.kind === "subagent") {
         registry.checkIn(task.id);
-        const progress = task.progress?.();
+        const progress = readProgressSafe(task);
         const body = progress ? `\n${progress}` : "\n(no activity reported yet)";
         return {
           content: [

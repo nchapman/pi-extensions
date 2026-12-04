@@ -374,6 +374,17 @@ describe("formatReminderWake", () => {
     const subagentTask = { ...task, kind: "subagent" } as const;
     expect(formatReminderWake(subagentTask, 30_000)).toContain("no activity reported yet");
   });
+  it("degrades gracefully when a progress reader throws (timer context, no host crash)", () => {
+    const throwing = {
+      ...task,
+      kind: "subagent",
+      progress: () => {
+        throw new Error("boom");
+      },
+    } as const;
+    expect(() => formatReminderWake(throwing, 30_000)).not.toThrow();
+    expect(formatReminderWake(throwing, 30_000)).toContain("no activity reported yet");
+  });
 
   it("names the trigger and the next check-in for an automatic one", () => {
     const chatty = { ...task, progress: () => "new output since the last look (10B):\nhi" };
@@ -508,6 +519,21 @@ describe("describeRunningTasks", () => {
     expect(text).toContain("t-s (subagent, 3s) reviewer — 3 turns · running bash");
     expect(text).toContain("t-b (bash, 3s) build");
     expect(text).not.toContain("CONSUMING-OUTPUT");
+  });
+
+  it("does not throw when a subagent progress reader throws", () => {
+    const sub: BgTask = {
+      id: "t-s",
+      name: "r",
+      kind: "subagent",
+      state: "running",
+      startedAt: 1_000,
+      progress: () => {
+        throw new Error("boom");
+      },
+    };
+    expect(() => describeRunningTasks([sub], 2_000)).not.toThrow();
+    expect(describeRunningTasks([sub], 2_000)).toContain("t-s (subagent, 1s) r");
   });
 });
 

@@ -2965,6 +2965,11 @@ describe("attachPartial", () => {
     attachPartial(e, "work", 125_000);
     expect(e.message).toContain("Partial output before kill (last assistant text, 125s before kill):\nwork");
   });
+  it("uses exit wording for a nonzero-exit salvage", () => {
+    const e = new Error("exited with code 1");
+    attachPartial(e, "work", 5_000, "exit");
+    expect(e.message).toContain("Partial output before exit (last assistant text, 5s before exit):\nwork");
+  });
 });
 
 describe("subagent progress via adoption", () => {
