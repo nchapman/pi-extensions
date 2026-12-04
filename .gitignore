@@ -5,3 +5,6 @@ coverage/
 # eval artifacts
 scripts/eval/results/
 .pi/
+
+# recall runtime artifact (normally written into the session dir)
+recall-vectors.bin
