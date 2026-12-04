@@ -370,11 +370,9 @@ describe("formatReminderWake", () => {
     );
   });
 
-  it("falls back to the subagent signal note when there is no progress to report", () => {
+  it("falls back to a no-activity note for a subagent with no progress to report", () => {
     const subagentTask = { ...task, kind: "subagent" } as const;
-    expect(formatReminderWake(subagentTask, 30_000)).toContain(
-      "subagents stream no output, so elapsed time is the only signal",
-    );
+    expect(formatReminderWake(subagentTask, 30_000)).toContain("no activity reported yet");
   });
 
   it("names the trigger and the next check-in for an automatic one", () => {
@@ -487,6 +485,29 @@ describe("describeRunningTasks", () => {
       persistent: true,
     };
     expect(describeRunningTasks([dev], 4_000)).toBe("t-c (bash, persistent, daemon, 3s) npm run dev");
+  });
+
+  it("shows a running subagent's progress but leaves bash output alone (it is consuming)", () => {
+    const sub: BgTask = {
+      id: "t-s",
+      name: "reviewer",
+      kind: "subagent",
+      state: "running",
+      startedAt: 1_000,
+      progress: () => "3 turns · running bash",
+    };
+    const bash: BgTask = {
+      id: "t-b",
+      name: "build",
+      kind: "bash",
+      state: "running",
+      startedAt: 1_000,
+      progress: () => "CONSUMING-OUTPUT",
+    };
+    const text = describeRunningTasks([sub, bash], 4_000);
+    expect(text).toContain("t-s (subagent, 3s) reviewer — 3 turns · running bash");
+    expect(text).toContain("t-b (bash, 3s) build");
+    expect(text).not.toContain("CONSUMING-OUTPUT");
   });
 });
 
@@ -901,14 +922,19 @@ describe("createTaskRegistry", () => {
       expect(d.sendUserMessage).toHaveBeenCalledTimes(2);
     });
 
-    it("covers subagent tasks too, with their no-output signal", () => {
+    it("covers subagent tasks too, carrying their live progress", () => {
       const d = idleDeps();
-      const id = d.registry.adopt({ name: "reviewer", kind: "subagent", kill() {} });
+      const id = d.registry.adopt({
+        name: "reviewer",
+        kind: "subagent",
+        kill() {},
+        progress: () => "3 turns · 14 tool calls · running bash",
+      });
       d.clock.tick += 900_000;
       d.timers[0].fn();
       expect(d.sendUserMessage).toHaveBeenCalledWith(
         `[reminder] ${id} (subagent, 15m) still running — automatic check-in: 15m passed with no check` +
-          `\nsubagents stream no output, so elapsed time is the only signal${NOTHING_TO_DO} The next automatic check-in follows in 15m unless you peek with task ${id} first.`,
+          `\n3 turns · 14 tool calls · running bash${NOTHING_TO_DO} The next automatic check-in follows in 15m unless you peek with task ${id} first.`,
       );
     });
 
@@ -2181,12 +2207,26 @@ describe("createTaskTool", () => {
     expect(second).not.toContain("head-");
   });
 
-  it("reports subagent tasks without streaming output", async () => {
+  it("reports a running subagent's live progress line", async () => {
+    const d = setup();
+    const subId = d.registry.adopt({
+      name: "reviewer",
+      kind: "subagent",
+      kill: () => undefined,
+      progress: () => '3 turns · 14 tool calls · running bash · last: "reviewing the diff"',
+    });
+    const result = await d.tool.execute("1", { id: subId }, undefined, undefined, d.ctx);
+    const text = textOf(result);
+    expect(text).toContain("subagent, running");
+    expect(text).toContain('3 turns · 14 tool calls · running bash · last: "reviewing the diff"');
+  });
+
+  it("reports a subagent with no progress yet as no activity", async () => {
     const d = setup();
     const subId = d.registry.adopt({ name: "reviewer", kind: "subagent", kill: () => undefined });
     const result = await d.tool.execute("1", { id: subId }, undefined, undefined, d.ctx);
     expect(textOf(result)).toContain("subagent, running");
-    expect(textOf(result)).toContain("stream no output");
+    expect(textOf(result)).toContain("(no activity reported yet)");
   });
 
   it("reports a settled bash task with its status and full-output path", async () => {

@@ -1,7 +1,9 @@
 /** The child runner: spawning pi as a subprocess, streaming its JSON event
  * output (text partials + usage accounting), the hard-timeout and idle
  * watchdogs, background adoption into the shared task registry, and the
- * bounded-concurrency driver for batch calls. */
+ * bounded-concurrency driver for batch calls. The same event stream feeds a
+ * bounded live-progress line exposed to `task` peek/check-in after adoption,
+ * and a kill (timeout or stall) salvages the child's last partial text. */
 
 import { spawn as nodeSpawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -20,7 +22,12 @@ import { extractAssistantText } from "./agents";
 
 /** The standard built-in tool set recognized and filterable by subagents. */
 export const BUILTIN_TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const DEFAULT_TIMEOUT_MS = 20 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
+/** Per-call hard-timeout bounds (minutes): a caller may grant a known-long job
+ *  more time, but never unbounded — the idle watchdog remains the dead-request
+ *  safety, and this ceiling stops a typo from letting a child run for days. */
+export const MIN_CALL_TIMEOUT_MIN = 1;
+export const MAX_CALL_TIMEOUT_MIN = 240;
 /** Default idle watchdog: a child waiting on its LLM this long without a
  * single stdout event is a dead request, not a slow one — exported so tests
  * and docs pin the contract. Tool executions are exempt (see runChild). */
@@ -66,6 +73,15 @@ export interface AgentDef {
 export function parseTimeoutMs(env: NodeJS.ProcessEnv): number {
   const raw = Number(env.PI_SUBAGENT_TIMEOUT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TIMEOUT_MS;
+}
+
+/** Resolve a run's hard timeout from an optional per-call minutes value: a
+ *  positive finite number wins (clamped to [MIN, MAX] minutes), anything else
+ *  keeps the env/default. Pure so tests pin the clamp without timers. */
+export function resolveCallTimeoutMs(minutes: unknown, envDefaultMs: number): number {
+  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return envDefaultMs;
+  const clamped = Math.min(MAX_CALL_TIMEOUT_MIN, Math.max(MIN_CALL_TIMEOUT_MIN, minutes));
+  return Math.round(clamped * 60_000);
 }
 
 /** Idle watchdog for child runs: kill a child that has waited on its LLM
@@ -534,6 +550,65 @@ export function formatUsageLine(u: ChildUsage): string {
   return `${k(u.totalTokens)} tokens (${k(u.input)} in / ${k(u.output)} out), $${u.cost.total.toFixed(3)}`;
 }
 
+/** Rolling activity snapshot a running subagent reports on `task` peek and
+ *  check-in wakes. Built from the child's JSON event stream (the same events
+ *  that drive the idle watchdog), so progress costs no extra channel. Bounded
+ *  by construction: counts plus one short text snippet, never the full reply. */
+export interface SubagentProgress {
+  turns: number;
+  toolCalls: number;
+  activeTools: string[];
+  lastText: string;
+  lastActivityAt: number;
+}
+
+export function newProgress(now: number): SubagentProgress {
+  return { turns: 0, toolCalls: 0, activeTools: [], lastText: "", lastActivityAt: now };
+}
+
+const PROGRESS_SNIPPET_MAX = 120;
+
+/** One bounded progress line for peek/check-in wakes. Pure so tests pin the
+ *  rendering. `now` is injectable for deterministic idle reporting. */
+export function formatSubagentProgress(p: SubagentProgress, usage?: ChildUsage, now: number = Date.now()): string {
+  if (p.turns === 0 && p.toolCalls === 0 && !p.lastText) {
+    return "no activity yet — waiting on the first model response";
+  }
+  const parts = [
+    `${p.turns} turn${p.turns === 1 ? "" : "s"}`,
+    `${p.toolCalls} tool call${p.toolCalls === 1 ? "" : "s"}`,
+  ];
+  if (usage) {
+    const t = usage.totalTokens;
+    parts.push(`${t < 1000 ? t : `${(t / 1000).toFixed(1)}k`} tok`);
+  }
+  if (p.activeTools.length) {
+    // Bounded like the snippet: a child can open many parallel tools (or emit
+    // a huge name), and this line rides in wakes/peeks — cap count and length.
+    const names = p.activeTools.map((n) => n.slice(0, 24));
+    const shown = names.slice(0, 3).join(", ");
+    parts.push(`running ${shown}${names.length > 3 ? ` +${names.length - 3} more` : ""}`);
+  }
+  const quietSec = Math.max(0, Math.round((now - p.lastActivityAt) / 1000));
+  if (quietSec >= 5) parts.push(`quiet ${quietSec}s`);
+  const flat = p.lastText.replace(/\s+/g, " ").trim();
+  const snippet = flat.slice(0, PROGRESS_SNIPPET_MAX);
+  if (snippet) parts.push(`last: "${snippet}${flat.length > PROGRESS_SNIPPET_MAX ? "…" : ""}"`);
+  return parts.join(" · ");
+}
+
+const PARTIAL_SALVAGE_MAX = 2000;
+
+/** Append the child's last partial text to a kill error so a timed-out or
+ *  stalled run hands back the work it had instead of nothing. Mutates the
+ *  error message (the wake and the blocking error both surface it). */
+export function attachPartial(error: Error, lastText: string): void {
+  const partial = lastText.trim();
+  if (!partial) return;
+  const capped = partial.length > PARTIAL_SALVAGE_MAX ? `${partial.slice(0, PARTIAL_SALVAGE_MAX)}…` : partial;
+  error.message += `\n\nPartial output before kill:\n${capped}`;
+}
+
 /** The tool result when a child moves to the background: what happened, and
  * how the result is received. Wakes steer in — delivered as the parent's next
  * message at a turn boundary, even mid-run — so the notice says the result
@@ -550,7 +625,7 @@ export function adoptSubagentTask(
   handle: AdoptedHandle<ChildRun>,
   sessionDir: string | undefined,
 ): string {
-  const id = registry.adopt({ name: agentName, kind: "subagent", kill: handle.kill });
+  const id = registry.adopt({ name: agentName, kind: "subagent", kill: handle.kill, progress: handle.progress });
   // Duration counts from the child's spawn, not its adoption.
   const startedAt = handle.startedAt;
   handle.completion.then(
@@ -629,6 +704,7 @@ export function runChild(
     // Usage accumulates across attempts — a resolution failure reports none,
     // but a retried run keeps its spend credited.
     let lastUsage: ChildUsage | undefined;
+    const progress = newProgress(Date.now());
     let settled = false;
     // Adoption state: once the soft threshold fires, the outer promise has
     // resolved and every later event settles the completion promise instead.
@@ -675,6 +751,9 @@ export function runChild(
       // only requests again after every tool of the turn has finished) or when
       // the stdout cap discards data — both fail toward detection, never away.
       const openToolRuns = new Set<string>();
+      const toolNames = new Map<string, string>();
+      const textBlocks = new Map<number, string>();
+      progress.activeTools = [];
       // -e pairs are resolved once so every attempt (and the exit-error hint)
       // sees the same set; env folding happened earlier, in effectiveAgent —
       // a definition concern, not a runner concern.
@@ -695,18 +774,46 @@ export function runChild(
           const event = JSON.parse(trimmed) as {
             type?: string;
             toolCallId?: string;
+            toolName?: string;
+            assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string; content?: unknown };
             message?: { role?: string; usage?: unknown; content?: unknown };
           };
           if (event.type === "tool_execution_start") {
-            openToolRuns.add(event.toolCallId ?? "");
+            const callId = event.toolCallId ?? "";
+            openToolRuns.add(callId);
+            toolNames.set(callId, event.toolName ?? "tool");
+            progress.toolCalls++;
+            progress.activeTools = [...toolNames.values()];
           } else if (event.type === "tool_execution_end") {
-            openToolRuns.delete(event.toolCallId ?? "");
+            const callId = event.toolCallId ?? "";
+            openToolRuns.delete(callId);
+            toolNames.delete(callId);
+            progress.activeTools = [...toolNames.values()];
           } else if (event.type === "message_start" && event.message?.role === "assistant") {
             // A new assistant message means the previous turn's tools all
             // finished — heal any end line the stdout cap ate below.
             openToolRuns.clear();
+            toolNames.clear();
+            progress.activeTools = [];
+            textBlocks.clear();
+          } else if (event.type === "message_update") {
+            // Wire message_update is delta-only ({usage, assistantMessageEvent});
+            // accumulate text deltas by contentIndex so the progress snippet goes
+            // live mid-response and a mid-stream kill salvages in-flight text.
+            const ame = event.assistantMessageEvent;
+            const idx = ame?.contentIndex ?? 0;
+            if (ame?.type === "text_delta" && typeof ame.delta === "string") {
+              textBlocks.set(idx, (textBlocks.get(idx) ?? "") + ame.delta);
+              progress.lastText = [...textBlocks.values()].join("");
+            } else if (ame?.type === "text_end") {
+              const content = typeof ame.content === "string" ? ame.content : extractAssistantText(ame.content);
+              textBlocks.set(idx, content);
+              progress.lastText = [...textBlocks.values()].join("");
+            }
           }
           if (event.type === "message_end" && event.message?.role === "assistant") {
+            progress.turns++;
+            textBlocks.clear();
             // Each assistant message carries its request's final usage; summing them
             // mirrors pi's own session accounting (message_update resets per request).
             if (looksLikeUsage(event.message.usage)) {
@@ -715,6 +822,7 @@ export function runChild(
             const text = extractAssistantText(event.message.content);
             if (text) {
               lastText = text;
+              progress.lastText = text;
               // Partials have nowhere to go once the tool result returned (adoption).
               if (!adopted) {
                 onUpdate?.({
@@ -731,12 +839,15 @@ export function runChild(
 
       child.stdout.on("data", (chunk: Buffer) => {
         lastActivityAt = Date.now();
+        progress.lastActivityAt = lastActivityAt;
         stdoutBuf += chunk.toString();
         if (stdoutBuf.length > STDOUT_BUF_MAX) {
           // The discard can lose whole event lines — a >1MiB tool result makes
           // its own tool_execution_end the culprit — so the tool-phase
           // bookkeeping becomes unreliable: re-arm the watchdog.
           openToolRuns.clear();
+          toolNames.clear();
+          progress.activeTools = [];
           const nl = stdoutBuf.lastIndexOf("\n");
           stdoutBuf = nl >= 0 ? stdoutBuf.slice(nl + 1) : "";
         }
@@ -755,6 +866,7 @@ export function runChild(
       const timeout = setTimeout(() => {
         child.kill("SIGKILL");
         const error = new Error(`Subagent "${agent.name}" timed out after ${Math.round(timeoutMs / 1000)}s`);
+        attachPartial(error, progress.lastText);
         // The hard timeout survives adoption: a backgrounded child still can't run forever.
         if (adopted) {
           if (completionSettled) return;
@@ -779,6 +891,7 @@ export function runChild(
           `Subagent "${agent.name}" stalled: no output for ${silentFor}s (request likely dead)`,
         ) as Error & { stalled: true };
         error.stalled = true;
+        attachPartial(error, progress.lastText);
         if (adopted) {
           if (completionSettled) return;
           completionSettled = true;
@@ -821,7 +934,12 @@ export function runChild(
               });
               let id: string;
               try {
-                id = options.onAdopted!({ completion, kill: () => currentChild?.kill("SIGKILL"), startedAt });
+                id = options.onAdopted!({
+                  completion,
+                  kill: () => currentChild?.kill("SIGKILL"),
+                  startedAt,
+                  progress: () => formatSubagentProgress(progress, lastUsage),
+                });
               } catch (error) {
                 // Fence later events out of the completion path, kill the child,
                 // and fail the call — adoption never happened.

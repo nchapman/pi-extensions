@@ -46,6 +46,12 @@ import {
   summarizeTask,
   renderSubagentResult,
   isStalledError,
+  formatSubagentProgress,
+  newProgress,
+  attachPartial,
+  resolveCallTimeoutMs,
+  MIN_CALL_TIMEOUT_MIN,
+  MAX_CALL_TIMEOUT_MIN,
   type AgentDef,
   type ChildLike,
   type ChildRun,
@@ -320,10 +326,10 @@ describe("loadAgents", () => {
 
 describe("env parsing", () => {
   it("uses defaults for missing or invalid values", () => {
-    expect(parseTimeoutMs({})).toBe(1_200_000);
-    expect(parseTimeoutMs({ PI_SUBAGENT_TIMEOUT_MS: "abc" })).toBe(1_200_000);
-    expect(parseTimeoutMs({ PI_SUBAGENT_TIMEOUT_MS: "0" })).toBe(1_200_000);
-    expect(parseTimeoutMs({ PI_SUBAGENT_TIMEOUT_MS: "-5" })).toBe(1_200_000);
+    expect(parseTimeoutMs({})).toBe(3_600_000);
+    expect(parseTimeoutMs({ PI_SUBAGENT_TIMEOUT_MS: "abc" })).toBe(3_600_000);
+    expect(parseTimeoutMs({ PI_SUBAGENT_TIMEOUT_MS: "0" })).toBe(3_600_000);
+    expect(parseTimeoutMs({ PI_SUBAGENT_TIMEOUT_MS: "-5" })).toBe(3_600_000);
     expect(parseConcurrency({})).toBe(4);
     expect(parseConcurrency({ PI_SUBAGENT_CONCURRENCY: "x" })).toBe(4);
   });
@@ -2838,5 +2844,195 @@ describe("resolveChildCommand", () => {
 
   it("treats a whitespace PI_SUBAGENT_BIN as unset", () => {
     expect(resolveChildCommand({ PI_SUBAGENT_BIN: "  " } as NodeJS.ProcessEnv)).toBe("pi");
+  });
+});
+
+describe("resolveCallTimeoutMs", () => {
+  const envDefault = 60 * 60_000;
+  it("keeps the env default for missing, non-number, or non-positive values", () => {
+    expect(resolveCallTimeoutMs(undefined, envDefault)).toBe(envDefault);
+    expect(resolveCallTimeoutMs("30" as unknown, envDefault)).toBe(envDefault);
+    expect(resolveCallTimeoutMs(NaN, envDefault)).toBe(envDefault);
+    expect(resolveCallTimeoutMs(0, envDefault)).toBe(envDefault);
+    expect(resolveCallTimeoutMs(-5, envDefault)).toBe(envDefault);
+  });
+  it("converts positive minutes to milliseconds", () => {
+    expect(resolveCallTimeoutMs(30, envDefault)).toBe(30 * 60_000);
+  });
+  it("clamps to the [MIN, MAX] minute bounds", () => {
+    expect(resolveCallTimeoutMs(0.1, envDefault)).toBe(MIN_CALL_TIMEOUT_MIN * 60_000);
+    expect(resolveCallTimeoutMs(10_000, envDefault)).toBe(MAX_CALL_TIMEOUT_MIN * 60_000);
+  });
+});
+
+describe("formatSubagentProgress", () => {
+  it("reports no activity before the first response", () => {
+    expect(formatSubagentProgress(newProgress(0), undefined, 0)).toBe(
+      "no activity yet — waiting on the first model response",
+    );
+  });
+  it("renders turns, tool calls, tokens, the current tool, and a snippet", () => {
+    const p = newProgress(0);
+    p.turns = 3;
+    p.toolCalls = 14;
+    p.activeTools = ["bash"];
+    p.lastText = "reviewing the diff";
+    const line = formatSubagentProgress(p, USAGE(), 0);
+    expect(line).toContain("3 turns");
+    expect(line).toContain("14 tool calls");
+    expect(line).toContain("running bash");
+    expect(line).toContain('last: "reviewing the diff"');
+    expect(line).toContain("tok");
+  });
+  it("bounds the snippet and marks truncation", () => {
+    const p = newProgress(0);
+    p.turns = 1;
+    p.lastText = "x".repeat(500);
+    const line = formatSubagentProgress(p, undefined, 0);
+    expect(line).toContain("…");
+    expect(line.length).toBeLessThan(200);
+  });
+  it("reports quiet seconds once activity has paused", () => {
+    const p = newProgress(0);
+    p.turns = 1;
+    expect(formatSubagentProgress(p, undefined, 12_000)).toContain("quiet 12s");
+  });
+  it("singularizes one turn and one tool call", () => {
+    const p = newProgress(0);
+    p.turns = 1;
+    p.toolCalls = 1;
+    const line = formatSubagentProgress(p, undefined, 0);
+    expect(line).toContain("1 turn ·");
+    expect(line).toContain("1 tool call");
+    expect(line).not.toContain("1 tool calls");
+  });
+  it("caps the number and length of concurrent tool names", () => {
+    const p = newProgress(0);
+    p.turns = 1;
+    p.activeTools = ["bash", "read", "edit", "grep", "find"];
+    expect(formatSubagentProgress(p, undefined, 0)).toContain("running bash, read, edit +2 more");
+    const long = newProgress(0);
+    long.turns = 1;
+    long.activeTools = ["x".repeat(100)];
+    const line = formatSubagentProgress(long, undefined, 0);
+    expect(line).toContain(`running ${"x".repeat(24)}`);
+    expect(line).not.toContain("x".repeat(25));
+  });
+  it("does not mark truncation when whitespace collapses the text under the cap", () => {
+    const p = newProgress(0);
+    p.turns = 1;
+    p.lastText = `a${" ".repeat(200)}b`;
+    const line = formatSubagentProgress(p, undefined, 0);
+    expect(line).toContain('last: "a b"');
+    expect(line).not.toContain("…");
+  });
+});
+
+describe("attachPartial", () => {
+  it("appends trimmed partial output to the error message", () => {
+    const e = new Error("timed out");
+    attachPartial(e, "  partial work  ");
+    expect(e.message).toContain("Partial output before kill:\npartial work");
+  });
+  it("caps long partial output", () => {
+    const e = new Error("timed out");
+    attachPartial(e, "y".repeat(5000));
+    expect(e.message.length).toBeLessThan(2200);
+    expect(e.message).toContain("…");
+  });
+  it("leaves the message unchanged when there is no partial text", () => {
+    const e = new Error("timed out");
+    attachPartial(e, "   ");
+    expect(e.message).toBe("timed out");
+  });
+});
+
+describe("subagent progress via adoption", () => {
+  it("exposes a progress accessor that reflects streamed events", async () => {
+    const child = fakeChild();
+    let handle: AdoptedHandle<ChildRun> | undefined;
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 5000, adoptAfterMs: 5, onAdopted: (h) => ((handle = h), "bg-1") },
+      () => child,
+    );
+    await promise;
+    expect(handle?.progress).toBeTypeOf("function");
+    expect(handle!.progress!()).toContain("no activity yet");
+    child.stdoutEmit(toolStartLine("c1") + "\n");
+    child.stdoutEmit(assistantLine("working on it") + "\n");
+    const line = handle!.progress!();
+    expect(line).toContain("1 turn");
+    expect(line).toContain("1 tool call");
+    expect(line).toContain("running bash");
+    expect(line).toContain('last: "working on it"');
+    child.stdoutEmit(toolEndLine("c1") + "\n");
+    expect(handle!.progress!()).not.toContain("running bash");
+    child.close(0);
+    await handle!.completion;
+  });
+
+  it("salvages partial output when the hard timeout kills an adopted child", async () => {
+    const child = fakeChild();
+    let handle: AdoptedHandle<ChildRun> | undefined;
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 40, adoptAfterMs: 5, onAdopted: (h) => ((handle = h), "bg-1") },
+      () => child,
+    );
+    await promise;
+    child.stdoutEmit(assistantLine("half-finished analysis") + "\n");
+    await expect(handle!.completion).rejects.toThrow(/Partial output before kill:\nhalf-finished analysis/);
+    expect(child.killed).toBe(true);
+  });
+
+  it("salvages in-flight text from message_update when killed mid-stream", async () => {
+    const child = fakeChild();
+    let handle: AdoptedHandle<ChildRun> | undefined;
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 40, adoptAfterMs: 5, onAdopted: (h) => ((handle = h), "bg-1") },
+      () => child,
+    );
+    await promise;
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "streaming " },
+      }) + "\n",
+    );
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "partial answer" },
+      }) + "\n",
+    );
+    expect(handle!.progress!()).toContain('last: "streaming partial answer"');
+    await expect(handle!.completion).rejects.toThrow(/Partial output before kill:\nstreaming partial answer/);
+  });
+
+  it("clears stale tool names when the stdout cap discards a tool end line", async () => {
+    const child = fakeChild();
+    let handle: AdoptedHandle<ChildRun> | undefined;
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 5000, adoptAfterMs: 5, onAdopted: (h) => ((handle = h), "bg-1") },
+      () => child,
+    );
+    await promise;
+    child.stdoutEmit(toolStartLine("c1") + "\n");
+    expect(handle!.progress!()).toContain("running bash");
+    child.stdoutEmit(`${"z".repeat(1024 * 1024 + 10)}\n`);
+    expect(handle!.progress!()).not.toContain("running bash");
+    child.close(0);
+    await handle!.completion;
   });
 });

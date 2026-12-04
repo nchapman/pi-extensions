@@ -59,6 +59,7 @@ import {
   parseConcurrency,
   parseIdleTimeoutMs,
   parseTimeoutMs,
+  resolveCallTimeoutMs,
   childModelPlan,
   resolveChildThinking,
   runChild,
@@ -84,6 +85,12 @@ const backgroundField = Type.Optional(
       "Run in the background: return immediately with a task id, then end your turn if you have nothing else to do — the result is delivered to you automatically as your next message, even mid-run.",
   }),
 );
+const timeoutField = Type.Optional(
+  Type.Number({
+    description:
+      "Hard timeout for this run in minutes (default 60, clamped 1–240). Grant a known-long job more time; the idle watchdog still kills a child whose model request goes silent.",
+  }),
+);
 const taskItem = Type.Object({
   agent: Type.Optional(Type.String({ description: "Named agent from the available list" })),
   agent_md: Type.Optional(
@@ -95,6 +102,7 @@ const taskItem = Type.Object({
   task: taskField,
   thinking: thinkingField,
   background: backgroundField,
+  timeout: timeoutField,
 });
 
 export function registerSubagentTools(
@@ -187,7 +195,7 @@ By default the call blocks until the subagent finishes — waiting on a tool cal
         };
       }
       const options: RunChildOptions = {
-        timeoutMs: parseTimeoutMs(process.env),
+        timeoutMs: resolveCallTimeoutMs(params.timeout, parseTimeoutMs(process.env)),
         idleTimeoutMs: parseIdleTimeoutMs(process.env),
         onUpdate,
         signal,
@@ -303,7 +311,7 @@ By default the call blocks until every subagent finishes — waiting on a tool c
         params.tasks.map((t) => () => {
           const agent = resolveAgentDef(list, t);
           const options: RunChildOptions = {
-            timeoutMs,
+            timeoutMs: resolveCallTimeoutMs(t.timeout, timeoutMs),
             idleTimeoutMs,
             signal,
             thinking: resolveChildThinking(t.thinking, agent.thinking),

@@ -166,6 +166,9 @@ export interface AdoptedHandle<T = { text: string; usage?: unknown }> {
   kill: () => void;
   /** Child spawn time (ms epoch), so wakes can report total runtime, not just background time. */
   startedAt: number;
+  /** Live progress line for peek/check-in wakes (subagents): a non-consuming
+   *  snapshot, undefined when the child has nothing to report yet. */
+  progress?: () => string | undefined;
 }
 
 /** Injected external capabilities and messaging channels for the task registry. */
@@ -416,9 +419,7 @@ export function formatReminderWake(
   // The wake must be content-bearing: a bare elapsed time is the only salient
   // number otherwise, and it reads as pressure — the observed 3m→1m check-in
   // escalation ended in killing a healthy run ~90s early.
-  const progress =
-    task.progress?.() ??
-    (task.kind === "subagent" ? "subagents stream no output, so elapsed time is the only signal" : undefined);
+  const progress = task.progress?.() ?? (task.kind === "subagent" ? "no activity reported yet" : undefined);
   const progressPart = progress ? `\n${progress}` : "";
   const again =
     idle !== undefined
@@ -2130,7 +2131,10 @@ export function describeRunningTasks(tasks: BgTask[], nowMs: number = Date.now()
   return tasks
     .map((t) => {
       const marks = [t.persistent ? "persistent" : "", t.daemon ? "daemon" : ""].filter(Boolean);
-      return `${t.id} (${t.kind}${marks.length ? `, ${marks.join(", ")}` : ""}, ${formatDuration(nowMs - t.startedAt)}) ${t.name}`;
+      // Subagent progress is a non-consuming snapshot; bash progress consumes
+      // the reminder channel's read offset, so the listing leaves bash alone.
+      const prog = t.kind === "subagent" ? t.progress?.() : undefined;
+      return `${t.id} (${t.kind}${marks.length ? `, ${marks.join(", ")}` : ""}, ${formatDuration(nowMs - t.startedAt)}) ${t.name}${prog ? ` — ${prog}` : ""}`;
     })
     .join("\n");
 }
@@ -2191,7 +2195,7 @@ export function createTaskTool(registry: TaskRegistry, opts: { now?: () => numbe
   return {
     name: "task",
     label: "Task status",
-    description: `Check on a background task (t-xxxxx) without waiting: state, elapsed time, and — for bash tasks — new output since your last check (the first check shows the last 4KB). Call with no id to list running tasks and pending check-ins.
+    description: `Check on a background task (t-xxxxx) without waiting: state, elapsed time, and new activity since your last check — bash tasks show new output (the first check shows the last 4KB), subagents show a progress line (turns, tool calls, current tool, last text). Call with no id to list running tasks and pending check-ins.
 Task ids come from bash (wait: background or auto), backgrounded subagents, or background wake messages.${
       idleTxt
         ? ` A running task nobody looks at for ${idleTxt} gets an automatic check-in — the listing shows when it is due, and a peek restarts that clock. Daemons (daemon: true) get none.`
@@ -2261,11 +2265,13 @@ Task ids come from bash (wait: background or auto), backgrounded subagents, or b
         : "the completion wake re-engages you";
       if (task.kind === "subagent") {
         registry.checkIn(task.id);
+        const progress = task.progress?.();
+        const body = progress ? `\n${progress}` : "\n(no activity reported yet)";
         return {
           content: [
             {
               type: "text",
-              text: `${task.id} (subagent, running, ${elapsed}) ${task.name} — still running; subagents stream no output, so there is nothing to learn by waiting: if you have nothing else to do, end your turn — the wake re-engages you.`,
+              text: `${task.id} (subagent, running, ${elapsed}) ${task.name}${body}\nPeek again later for new activity; if it doesn't change what you do, end your turn — ${whatNext}.`,
             },
           ],
           details: { kind: "task", id: task.id },
