@@ -64,20 +64,58 @@ export interface Gateway {
   maxTokens: number;
 }
 
+/** First positive finite integer among the candidates; undefined when none qualifies. */
+function firstTokenCount(...values: unknown[]): number | undefined {
+  for (const v of values) {
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return Math.floor(v);
+  }
+  return undefined;
+}
+
+/**
+ * Context length from the de-facto ecosystem fields, in llama-swap's order of
+ * specificity: vLLM `max_model_len`, OpenRouter/Halogen `context_length`, yamz
+ * `max_context`, llama.cpp `meta.n_ctx`. `meta.n_ctx_train` is deliberately
+ * excluded — it is the training limit, not the served window.
+ */
+export function listingContextWindow(m: Record<string, unknown>): number | undefined {
+  const meta = typeof m.meta === "object" && m.meta !== null ? (m.meta as Record<string, unknown>) : {};
+  return firstTokenCount(m.max_model_len, m.context_length, m.max_context, meta.n_ctx);
+}
+
+/**
+ * Input modalities from the OpenRouter/llama-server `architecture.input_modalities`
+ * block (llama-swap renders it from configured/discovered capabilities). pi only
+ * models text and image; anything else in the listing is ignored. Absent or
+ * unrecognized blocks mean text-only — never guess vision.
+ */
+export function listingInputModalities(m: Record<string, unknown>): ("text" | "image")[] {
+  const arch =
+    typeof m.architecture === "object" && m.architecture !== null
+      ? (m.architecture as Record<string, unknown>)
+      : {};
+  const mods = Array.isArray(arch.input_modalities) ? arch.input_modalities : [];
+  return mods.includes("image") ? ["text", "image"] : ["text"];
+}
+
 export function toModels(
-  data: { id?: unknown; name?: unknown }[],
+  data: unknown[],
   defaults: { contextWindow: number; maxTokens: number },
 ): ChatModel[] {
   return data
-    .filter((m) => typeof m.id === "string" && (m.id as string).length > 0)
+    .filter((m): m is Record<string, unknown> => {
+      if (typeof m !== "object" || m === null) return false;
+      const id = (m as Record<string, unknown>).id;
+      return typeof id === "string" && id.length > 0;
+    })
     .map((m) => ({
       type: "chat",
       id: m.id as string,
       name: typeof m.name === "string" && m.name.length > 0 ? m.name : (m.id as string),
       reasoning: false,
-      input: ["text"],
+      input: listingInputModalities(m),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: defaults.contextWindow,
+      contextWindow: listingContextWindow(m) ?? defaults.contextWindow,
       maxTokens: defaults.maxTokens,
     }));
 }
@@ -201,7 +239,7 @@ export async function fetchProviderModels(
   const res = await fetch(`${baseUrl}/models`, { signal });
   if (!res.ok) throw new Error(`GET /models returned ${res.status}`);
   const body = (await res.json()) as { data?: unknown };
-  const models = toModels(Array.isArray(body.data) ? (body.data as { id?: unknown; name?: unknown }[]) : [], defaults);
+  const models = toModels(Array.isArray(body.data) ? body.data : [], defaults);
   if (models.length === 0) throw new Error("/models returned no models");
   return models;
 }

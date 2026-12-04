@@ -44,6 +44,44 @@ describe("toModels", () => {
     expect(model.contextWindow).toBe(32768);
     expect(model.maxTokens).toBe(4096);
   });
+
+  it("reads image input from architecture.input_modalities", () => {
+    const [vision] = toModels(
+      [{ id: "v", architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] } }],
+      DEFAULTS,
+    );
+    expect(vision.input).toEqual(["text", "image"]);
+    const [text] = toModels([{ id: "t", architecture: { input_modalities: ["text"] } }], DEFAULTS);
+    expect(text.input).toEqual(["text"]);
+  });
+
+  it("never guesses vision from absent or malformed modality blocks", () => {
+    for (const entry of [
+      { id: "a" },
+      { id: "a", architecture: null },
+      { id: "a", architecture: { input_modalities: "image" } },
+      { id: "a", architecture: { input_modalities: ["audio"] } },
+    ]) {
+      expect(toModels([entry], DEFAULTS)[0].input).toEqual(["text"]);
+    }
+  });
+
+  it("prefers advertised context over gateway defaults, in ecosystem field order", () => {
+    const [vllm] = toModels([{ id: "a", max_model_len: 131072, context_length: 999 }], DEFAULTS);
+    expect(vllm.contextWindow).toBe(131072);
+    const [openrouter] = toModels([{ id: "a", context_length: 200000 }], DEFAULTS);
+    expect(openrouter.contextWindow).toBe(200000);
+    const [llamacpp] = toModels([{ id: "a", meta: { n_ctx: 8192, n_ctx_train: 1048576 } }], DEFAULTS);
+    expect(llamacpp.contextWindow).toBe(8192);
+  });
+
+  it("ignores non-positive or non-numeric context advertisements", () => {
+    const [model] = toModels(
+      [{ id: "a", max_model_len: 0, context_length: -5, max_context: "big", meta: { n_ctx: null } }],
+      DEFAULTS,
+    );
+    expect(model.contextWindow).toBe(262144);
+  });
 });
 
 describe("storedToModels", () => {
