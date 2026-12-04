@@ -560,13 +560,19 @@ export interface SubagentProgress {
   activeTools: string[];
   lastText: string;
   lastActivityAt: number;
+  /** When lastText last changed, so salvage can label how stale it is. */
+  lastTextAt: number;
 }
 
 export function newProgress(now: number): SubagentProgress {
-  return { turns: 0, toolCalls: 0, activeTools: [], lastText: "", lastActivityAt: now };
+  return { turns: 0, toolCalls: 0, activeTools: [], lastText: "", lastActivityAt: now, lastTextAt: now };
 }
 
 const PROGRESS_SNIPPET_MAX = 120;
+/** Per-block accumulation cap: consumers read only a 120-char snippet and a
+ *  2000-char salvage head, so keeping the head bounds memory and the per-delta
+ *  re-join cost (a long streamed message would otherwise be O(n²)). */
+const PROGRESS_BLOCK_CAP = 8192;
 
 /** One bounded progress line for peek/check-in wakes. Pure so tests pin the
  *  rendering. `now` is injectable for deterministic idle reporting. */
@@ -590,9 +596,11 @@ export function formatSubagentProgress(p: SubagentProgress, usage?: ChildUsage, 
     parts.push(`running ${shown}${names.length > 3 ? ` +${names.length - 3} more` : ""}`);
   }
   const quietSec = Math.max(0, Math.round((now - p.lastActivityAt) / 1000));
-  if (quietSec >= 5) parts.push(`quiet ${quietSec}s`);
+  // Silence while a tool runs is healthy work, not dead air — reporting "quiet"
+  // there is the escalation signal that has killed healthy runs before.
+  if (quietSec >= 5 && p.activeTools.length === 0) parts.push(`quiet ${quietSec}s`);
   const flat = p.lastText.replace(/\s+/g, " ").trim();
-  const snippet = flat.slice(0, PROGRESS_SNIPPET_MAX);
+  const snippet = flat.slice(0, PROGRESS_SNIPPET_MAX).replace(/"/g, "'");
   if (snippet) parts.push(`last: "${snippet}${flat.length > PROGRESS_SNIPPET_MAX ? "…" : ""}"`);
   return parts.join(" · ");
 }
@@ -600,13 +608,17 @@ export function formatSubagentProgress(p: SubagentProgress, usage?: ChildUsage, 
 const PARTIAL_SALVAGE_MAX = 2000;
 
 /** Append the child's last partial text to a kill error so a timed-out or
- *  stalled run hands back the work it had instead of nothing. Mutates the
- *  error message (the wake and the blocking error both surface it). */
-export function attachPartial(error: Error, lastText: string): void {
+ *  stalled run hands back the work it had instead of nothing. `ageMs` (how long
+ *  before the kill the text was produced) labels staleness so the parent can
+ *  discount old narration. Mutates the error message (the wake and the blocking
+ *  error both surface it). */
+export function attachPartial(error: Error, lastText: string, ageMs?: number): void {
   const partial = lastText.trim();
   if (!partial) return;
   const capped = partial.length > PARTIAL_SALVAGE_MAX ? `${partial.slice(0, PARTIAL_SALVAGE_MAX)}…` : partial;
-  error.message += `\n\nPartial output before kill:\n${capped}`;
+  const age =
+    ageMs !== undefined ? ` (last assistant text, ${Math.max(0, Math.round(ageMs / 1000))}s before kill)` : "";
+  error.message += `\n\nPartial output before kill${age}:\n${capped}`;
 }
 
 /** The tool result when a child moves to the background: what happened, and
@@ -803,12 +815,17 @@ export function runChild(
             const ame = event.assistantMessageEvent;
             const idx = ame?.contentIndex ?? 0;
             if (ame?.type === "text_delta" && typeof ame.delta === "string") {
-              textBlocks.set(idx, (textBlocks.get(idx) ?? "") + ame.delta);
-              progress.lastText = [...textBlocks.values()].join("");
+              const cur = textBlocks.get(idx) ?? "";
+              if (cur.length < PROGRESS_BLOCK_CAP) {
+                textBlocks.set(idx, (cur + ame.delta).slice(0, PROGRESS_BLOCK_CAP));
+                progress.lastText = [...textBlocks.values()].join("\n");
+                progress.lastTextAt = Date.now();
+              }
             } else if (ame?.type === "text_end") {
               const content = typeof ame.content === "string" ? ame.content : extractAssistantText(ame.content);
-              textBlocks.set(idx, content);
-              progress.lastText = [...textBlocks.values()].join("");
+              textBlocks.set(idx, content.slice(0, PROGRESS_BLOCK_CAP));
+              progress.lastText = [...textBlocks.values()].join("\n");
+              progress.lastTextAt = Date.now();
             }
           }
           if (event.type === "message_end" && event.message?.role === "assistant") {
@@ -823,6 +840,7 @@ export function runChild(
             if (text) {
               lastText = text;
               progress.lastText = text;
+              progress.lastTextAt = Date.now();
               // Partials have nowhere to go once the tool result returned (adoption).
               if (!adopted) {
                 onUpdate?.({
@@ -848,6 +866,7 @@ export function runChild(
           openToolRuns.clear();
           toolNames.clear();
           progress.activeTools = [];
+          textBlocks.clear();
           const nl = stdoutBuf.lastIndexOf("\n");
           stdoutBuf = nl >= 0 ? stdoutBuf.slice(nl + 1) : "";
         }
@@ -866,7 +885,7 @@ export function runChild(
       const timeout = setTimeout(() => {
         child.kill("SIGKILL");
         const error = new Error(`Subagent "${agent.name}" timed out after ${Math.round(timeoutMs / 1000)}s`);
-        attachPartial(error, progress.lastText);
+        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
         // The hard timeout survives adoption: a backgrounded child still can't run forever.
         if (adopted) {
           if (completionSettled) return;
@@ -891,7 +910,7 @@ export function runChild(
           `Subagent "${agent.name}" stalled: no output for ${silentFor}s (request likely dead)`,
         ) as Error & { stalled: true };
         error.stalled = true;
-        attachPartial(error, progress.lastText);
+        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
         if (adopted) {
           if (completionSettled) return;
           completionSettled = true;
@@ -988,6 +1007,7 @@ export function runChild(
           const error = new Error(
             `Subagent "${agent.name}" exited with code ${code}: ${stderrBuf.slice(-500) || "no stderr"}${hint}`,
           );
+          attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
           if (lastUsage) Object.assign(error, { usage: lastUsage });
           fail(error);
         }

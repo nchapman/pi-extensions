@@ -156,7 +156,9 @@ export interface BgTask {
   daemon?: boolean;
   /** Live progress line for check-in wakes; undefined when the kind has nothing to report.
    *  Consuming: calling it advances the reminder channel's read offset — the
-   *  delta it reports is one-shot, so call it exactly once per wake. */
+   *  delta it reports is one-shot, so call it exactly once per wake. Must not
+   *  throw: readers run inside reminder timers outside the delivery try/catch,
+   *  so a throw would escape into the host event loop. */
   progress?: () => string | undefined;
 }
 
@@ -2271,7 +2273,7 @@ Task ids come from bash (wait: background or auto), backgrounded subagents, or b
           content: [
             {
               type: "text",
-              text: `${task.id} (subagent, running, ${elapsed}) ${task.name}${body}\nPeek again later for new activity; if it doesn't change what you do, end your turn — ${whatNext}.`,
+              text: `${task.id} (subagent, running, ${elapsed}) ${task.name}${body}\nIf this doesn't change what you do, end your turn — ${whatNext}.`,
             },
           ],
           details: { kind: "task", id: task.id },

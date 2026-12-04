@@ -2926,6 +2926,21 @@ describe("formatSubagentProgress", () => {
     expect(line).toContain('last: "a b"');
     expect(line).not.toContain("…");
   });
+  it("does not report quiet while a tool is running (silence there is healthy)", () => {
+    const busy = newProgress(0);
+    busy.turns = 1;
+    busy.activeTools = ["bash"];
+    expect(formatSubagentProgress(busy, undefined, 60_000)).not.toContain("quiet");
+    const idle = newProgress(0);
+    idle.turns = 1;
+    expect(formatSubagentProgress(idle, undefined, 60_000)).toContain("quiet 60s");
+  });
+  it("strips double quotes from the snippet so it cannot forge the wrapper", () => {
+    const p = newProgress(0);
+    p.turns = 1;
+    p.lastText = 'say "hi" now';
+    expect(formatSubagentProgress(p, undefined, 0)).toContain("last: \"say 'hi' now\"");
+  });
 });
 
 describe("attachPartial", () => {
@@ -2944,6 +2959,11 @@ describe("attachPartial", () => {
     const e = new Error("timed out");
     attachPartial(e, "   ");
     expect(e.message).toBe("timed out");
+  });
+  it("labels the text age when provided so stale narration can be discounted", () => {
+    const e = new Error("timed out");
+    attachPartial(e, "work", 125_000);
+    expect(e.message).toContain("Partial output before kill (last assistant text, 125s before kill):\nwork");
   });
 });
 
@@ -2986,7 +3006,7 @@ describe("subagent progress via adoption", () => {
     );
     await promise;
     child.stdoutEmit(assistantLine("half-finished analysis") + "\n");
-    await expect(handle!.completion).rejects.toThrow(/Partial output before kill:\nhalf-finished analysis/);
+    await expect(handle!.completion).rejects.toThrow(/Partial output before kill[^\n]*\nhalf-finished analysis/);
     expect(child.killed).toBe(true);
   });
 
@@ -3014,7 +3034,7 @@ describe("subagent progress via adoption", () => {
       }) + "\n",
     );
     expect(handle!.progress!()).toContain('last: "streaming partial answer"');
-    await expect(handle!.completion).rejects.toThrow(/Partial output before kill:\nstreaming partial answer/);
+    await expect(handle!.completion).rejects.toThrow(/Partial output before kill[^\n]*\nstreaming partial answer/);
   });
 
   it("clears stale tool names when the stdout cap discards a tool end line", async () => {
@@ -3032,6 +3052,60 @@ describe("subagent progress via adoption", () => {
     expect(handle!.progress!()).toContain("running bash");
     child.stdoutEmit(`${"z".repeat(1024 * 1024 + 10)}\n`);
     expect(handle!.progress!()).not.toContain("running bash");
+    child.close(0);
+    await handle!.completion;
+  });
+
+  it("does not contaminate a new message's text after a stdout-cap discard", async () => {
+    const child = fakeChild();
+    let handle: AdoptedHandle<ChildRun> | undefined;
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 5000, adoptAfterMs: 5, onAdopted: (h) => ((handle = h), "bg-1") },
+      () => child,
+    );
+    await promise;
+    const delta = (t: string) =>
+      JSON.stringify({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: t },
+      }) + "\n";
+    child.stdoutEmit(delta("first message"));
+    expect(handle!.progress!()).toContain('last: "first message"');
+    child.stdoutEmit(`${"z".repeat(1024 * 1024 + 10)}\n`);
+    child.stdoutEmit(delta("second message"));
+    expect(handle!.progress!()).toContain('last: "second message"');
+    expect(handle!.progress!()).not.toContain("first message");
+    child.close(0);
+    await handle!.completion;
+  });
+
+  it("joins separate text blocks with a newline boundary", async () => {
+    const child = fakeChild();
+    let handle: AdoptedHandle<ChildRun> | undefined;
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 5000, adoptAfterMs: 5, onAdopted: (h) => ((handle = h), "bg-1") },
+      () => child,
+    );
+    await promise;
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "alpha" },
+      }) + "\n",
+    );
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "beta" },
+      }) + "\n",
+    );
+    expect(handle!.progress!()).toContain('last: "alpha beta"');
     child.close(0);
     await handle!.completion;
   });
