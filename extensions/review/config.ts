@@ -13,18 +13,17 @@ import path from "node:path";
 // Config
 // ---------------------------------------------------------------------------
 
-/** Default finder model — the qwen-token-plan pick ($0 marginal on the plan).
- * `:low` is the floor here, not a tuning choice: this endpoint's catalog nulls
- * `off`/`minimal` in thinkingLevelMap, so pi's clampThinkingLevel turns a
- * requested `:off` into `low` (thinking stays on — verified against pi source).
- * Prior measured arms were on opencode-go and do NOT transfer to this
- * endpoint/model/thinking combo: muse-spark-1.3-contributor:off ~69% recall
- * (67.7/71.0 across two 10-PR runs) @ $0.007/PR and ~29s/PR; deepseek-v4.1-flash:off
- * 80.6% @ $0.047/PR and 326s/PR (diffOnly protocol, 2026-11). Recall on the qwen
- * endpoint is unmeasured until eval:review is re-run. pi's `provider/id:thinking`
- * suffix means PI_REVIEW_MODEL and --model still override model and level
- * together. Re-run npm run eval:review whenever this changes. */
-export const DEFAULT_REVIEW_MODEL = "qwen-token-plan/deepseek-v4.1-flash-1017:low";
+/** Default finder model — the self-hosted yeti pick ($0 marginal, local).
+ * `qwen4-35b-a3b` is declared `reasoning: false` in models.json, so pi's
+ * clampThinkingLevel collapses every requested level to `off`
+ * (getSupportedThinkingLevels returns ["off"] for non-reasoning models) —
+ * thinking is disabled regardless of the suffix. Measured 2026-12 on the
+ * offline code-review-bench (10 PRs / 31 issues, deepseek-flash LLM judge):
+ * 77.4% recall, 90.9% Critical/High @ $0/PR, ~166s/PR, 135.9k tokens/PR.
+ * pi's `provider/id:thinking` suffix means PI_REVIEW_MODEL and --model still
+ * override model and level together. Re-run npm run eval:review whenever
+ * this changes. */
+export const DEFAULT_REVIEW_MODEL = "yeti/qwen4-35b-a3b:off";
 
 export interface ReviewConfig {
   /** Characters of diff per finder chunk (file-boundary aligned). */

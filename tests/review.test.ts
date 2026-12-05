@@ -577,7 +577,7 @@ describe("parseReviewConfig", () => {
     expect(c.attachChars).toBe(64_000);
     expect(c.maxChildren).toBe(8);
     expect(c.concurrency).toBe(8);
-    expect(c.model).toBe("qwen-token-plan/deepseek-v4.1-flash-1017:low");
+    expect(c.model).toBe("yeti/qwen4-35b-a3b:off");
     expect(c.checkCmd).toBe("");
     expect(c.persist).toBe(true);
     expect(c.idleTimeoutMs).toBe(5 * 60_000);
