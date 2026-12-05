@@ -134,34 +134,42 @@ async function judgeFindings(
   const ask = async (fs: Finding[], is: GoldenIssue[]) => {
     const task = fitTask(() => judgeTask(fs, is), "").task;
     // idleTimeoutMs: 0 — one tool-less LLM call; the timeout is the budget and
-    // askWithRetry already covers transient dead requests.
+    // askParsed already covers transient dead requests.
     return runChild(judgeAgent(), task, judgeModel, { timeoutMs: 5 * 60_000, idleTimeoutMs: 0 });
   };
   try {
     let tokens = 0;
     let cost = 0;
-    // One retry: judge calls are short and the common failure is a transient
-    // provider error mid-run — a second attempt is ~25s and saves the PR's
-    // recall from falling to the heuristic.
-    const askWithRetry = async (fs: Finding[], is: GoldenIssue[]) => {
+    // One retry on a transient failure — a provider error mid-run OR an
+    // unparseable generation (a format slip). A second attempt is ~25s and
+    // saves the PR's recall from falling to the heuristic. The last raw text
+    // rides on the error so the failure audit can show what the model said.
+    const askParsed = async (fs: Finding[], is: GoldenIssue[]) => {
       let lastErr: unknown;
+      let lastText = "";
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const run = await ask(fs, is);
-          if (!("adopted" in run)) return run;
-          lastErr = new Error("judge child was adopted, not run");
+          if ("adopted" in run) {
+            lastErr = new Error("judge child was adopted, not run");
+            continue;
+          }
+          lastText = run.text;
+          const parsed = parseJudge(run.text);
+          if (parsed) return { run, parsed };
+          lastErr = new Error("judge output unparseable");
         } catch (err) {
           lastErr = err;
         }
       }
-      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+      const error = lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+      (error as Error & { rawText?: string }).rawText = lastText;
+      throw error;
     };
-    const run = await askWithRetry(findings, issues);
+    const { run, parsed } = await askParsed(findings, issues);
     tokens += run.usage?.totalTokens ?? 0;
     cost += run.usage?.cost.total ?? 0;
-    const parsed = parseJudge(run.text);
-    const audit: JudgeAudit = { text: run.text.slice(0, 4000), matches: parsed ?? [] };
-    if (!parsed) throw new Error("judge output unparseable");
+    const audit: JudgeAudit = { text: run.text.slice(0, 4000), matches: parsed };
     const caught = new Map<number, number>();
     for (const m of parsed) {
       const issue = issues[m.issue - 1];
@@ -169,7 +177,11 @@ async function judgeFindings(
         caught.set(issue.issue_index, m.finding - 1);
       }
     }
-    if (caught.size === 0 && parsed.length > 0) throw new Error("every judge match out of range");
+    if (caught.size === 0 && parsed.length > 0) {
+      const error = new Error("every judge match out of range") as Error & { rawText?: string };
+      error.rawText = run.text;
+      throw error;
+    }
 
     // Leftovers pass: re-judge only unmatched issues against unused findings.
     // Reduced lists, renumbered — recovered matches lift back via the index maps.
@@ -196,13 +208,16 @@ async function judgeFindings(
     return { caught, matcher: "judge", tokens, cost, audit };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
+    const rawText = (err as Error & { rawText?: string }).rawText;
     console.log(`  [${label}] judge failed (${reason}) — heuristic`);
     // Audit the failure too: a heuristic row must explain itself in the JSONL,
-    // not silently look like the judge approved a zero.
+    // not silently look like the judge approved a zero. Keep the raw output so
+    // the failure is diagnosable after the fact, not just the reason string.
+    const detail = rawText ? `${reason}\n--- raw judge output ---\n${rawText.slice(0, 4000)}` : reason;
     return {
       caught: heuristicMatches(findings, issues),
       matcher: "heuristic",
-      audit: { text: `judge failed: ${reason}`, matches: [] },
+      audit: { text: `judge failed: ${detail}`, matches: [] },
     };
   }
 }
