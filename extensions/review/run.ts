@@ -147,15 +147,16 @@ export function defaultShell(cwd: string): (command: string) => Promise<string |
 /** Final outcome of a complete code review run, including formatted report, structured findings, and metadata. */
 export interface ReviewResult {
   report: string;
-  /** Every pipeline note (wiring disclosures plus per-finder errors), exposed
-   * so callers that cannot reach the written report — e.g. the report write
-   * itself failed — still surface the disclosures. */
+  /** Every pipeline note (wiring disclosures plus finder/verifier errors),
+   * exposed so callers that cannot reach the written report — e.g. the report
+   * write itself failed — still surface the disclosures. */
   notes: string[];
   /** The final (capped) findings behind the report — data, not just display. */
   findings: Finding[];
-  /** Per-finder failures and lens coverage gaps, disclosed in the report and
-   * exposed here so evals can record *why* a lens went quiet (timeouts reaping
-   * slow finders look identical to "found nothing" in findings alone). */
+  /** Finder and verifier-shard failures and lens coverage gaps, disclosed in
+   * the report and exposed here so evals can record *why* a lens went quiet
+   * (timeouts reaping slow finders look identical to "found nothing" in
+   * findings alone). */
   coverage: { errors: string[]; uncoveredFiles: string[]; lensCoverage: Record<number, string[]> };
   usage?: ChildUsage;
   findingCount: number;
@@ -770,8 +771,8 @@ export async function withStallRetry(
 }
 
 /** Markdown block for pipeline notes — wiring disclosures (e.g. a check
- * command skipped in a foreign directory) and per-finder errors. Rendered on
- * every path that produces a report, including the early returns: a clean
+ * command skipped in a foreign directory) and finder/verifier errors. Rendered
+ * on every path that produces a report, including the early returns: a clean
  * foreign tree is exactly where the skip note must still surface. */
 function pipelineNotesBlock(notes: string[]): string {
   return notes.length ? `\n\n**Pipeline notes**:\n${notes.map((e) => `- ${e}`).join("\n")}` : "";
@@ -1396,7 +1397,7 @@ export function summarizeForTool(result: ReviewResult, reportPath?: string): str
   }
   const gaps = result.coverage.uncoveredFiles;
   if (gaps.length > 0 || result.coverage.errors.length > 0) {
-    lines.push(`Coverage gaps: ${gaps.length} file(s) unreviewed, ${result.coverage.errors.length} finder error(s).`);
+    lines.push(`Coverage gaps: ${gaps.length} file(s) unreviewed, ${result.coverage.errors.length} error(s).`);
   }
   if (reportPath) lines.push(`Full report: ${reportPath}`);
   if (result.findings.length > 0) lines.push(TRIAGE_GUIDANCE);

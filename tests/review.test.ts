@@ -571,7 +571,7 @@ describe("parseReviewConfig", () => {
     });
     expect(gaps).toContain("No actionable findings.");
     expect(gaps).not.toContain("Triage:");
-    expect(gaps).toContain("Coverage gaps: 1 file(s) unreviewed, 1 finder error(s).");
+    expect(gaps).toContain("Coverage gaps: 1 file(s) unreviewed, 1 error(s).");
   });
 
   it("defaults without env (verification on, the measured config)", () => {
@@ -3356,6 +3356,101 @@ describe("runReview", () => {
     expect(result.coverage.errors.some((e) => e.includes("verifier shard") && e.includes("failed"))).toBe(true);
     // a usable shard means no whole-bundle unverified banner
     expect(result.report).not.toContain("Verification stage failed");
+  });
+
+  it("fails open when a shard exits cleanly but emits unparseable verdicts", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    const spawn = (() => {
+      const tasks: string[] = [];
+      const fn = ((_c: string, args: string[], _o: unknown) => {
+        const task = String(args[args.lastIndexOf("--") + 1]);
+        tasks.push(task);
+        if (task.includes("Correctness and logic"))
+          return childWithMessage(
+            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+          );
+        if (task.startsWith("# Verify")) {
+          // shard a exits 0 but emits no parseable verdict array; shard b confirms.
+          if (task.includes("b/src/a.ts")) return childWithMessage("I cannot produce JSON", 0);
+          return childWithMessage('```json\n[{"id":1,"verdict":"confirmed","reason":"traced b"}]\n```');
+        }
+        return childWithMessage("[]");
+      }) as SpawnFn & { tasks: string[] };
+      fn.tasks = tasks;
+      return fn;
+    })();
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    // a's candidates stay (null verdicts fail open), b confirmed — neither dropped
+    expect(result.findingCount).toBe(2);
+    expect(result.coverage.errors.some((e) => e.includes("src/a.ts") && e.includes("unparseable verdicts"))).toBe(true);
+    expect(result.report).not.toContain("Verification stage failed");
+  });
+
+  it("banners the whole bundle unverified when every verifier shard fails", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    const spawn = (() => {
+      const tasks: string[] = [];
+      const fn = ((_c: string, args: string[], _o: unknown) => {
+        const task = String(args[args.lastIndexOf("--") + 1]);
+        tasks.push(task);
+        if (task.includes("Correctness and logic"))
+          return childWithMessage(
+            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+          );
+        if (task.startsWith("# Verify")) return childWithMessage("verifier crashed", 1);
+        return childWithMessage("[]");
+      }) as SpawnFn & { tasks: string[] };
+      fn.tasks = tasks;
+      return fn;
+    })();
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(2);
+    // total wipeout: every candidate kept, whole bundle banner unverified
+    expect(result.findingCount).toBe(2);
+    expect(result.report).toContain("Verification stage failed");
+    expect(result.report).toContain("**unverified**");
   });
 
   it("diffOnly keeps a single full-diff verifier even with candidates across files", async () => {
