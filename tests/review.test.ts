@@ -3140,4 +3140,34 @@ describe("runReview", () => {
     expect(seen[0]).not.toContain("UNRELATED-B");
     expect(seen[0]).not.toContain("b/src/b.ts");
   });
+
+  it("diffOnly keeps the full verifier diff — no tree to recover stripped cross-file evidence", async () => {
+    const seen: string[] = [];
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic")) {
+        return '```json\n[{"file":"src/a.ts","line":2,"severity":"important","title":"T","detail":"D"}]\n```';
+      }
+      if (task.startsWith("# Verify")) {
+        seen.push(task);
+        return '```json\n[{"id":1,"verdict":"confirmed","reason":"traced"}]\n```';
+      }
+      return "[]";
+    });
+    await runReview({
+      cwd: "/repo",
+      config: CONFIG({ diffOnly: true }),
+      target: { kind: "default" },
+      deps: emptyDeps({ spawnFn: spawn }) as never,
+      provided: {
+        sections: [{ label: "fixture", text: SAMPLE_DIFF }],
+        repoRoot: "/tmp/empty",
+        targetLabel: "fixture",
+      },
+    });
+    expect(seen).toHaveLength(1);
+    // The candidate names only src/a.ts, but with no working tree the verifier
+    // must still see src/b.ts — a cross-file mechanism cannot be re-read.
+    expect(seen[0]).toContain("b/src/a.ts");
+    expect(seen[0]).toContain("b/src/b.ts");
+  });
 });

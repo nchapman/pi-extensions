@@ -1113,7 +1113,11 @@ export async function runReview(opts: {
     // no-attachments task made the verifier re-read every region from scratch
     // and let fitTask truncate the very region a candidate references on large
     // reviews. Scoping frees the byte headroom the attachments then use.
-    const relevantFiles = selectCandidateFiles(files, candidates);
+    // diffOnly keeps the FULL diff: with no working tree the verifier has no
+    // tools to recover a cross-file mechanism the scoping would strip, and its
+    // retrace rule demands evidence in the diff it has seen — narrowing there
+    // could force a mechanism-less reject/confirm (the eval runs diffOnly).
+    const relevantFiles = config.diffOnly ? files : selectCandidateFiles(files, candidates);
     const vDiff = relevantFiles.map((f) => f.text).join("\n");
     const vSkeleton = verifyTask({ diffText: "", guidelines, checkOutput, priorFindings, candidates });
     const vHeadroom = TASK_MAX_BYTES - Buffer.byteLength(vSkeleton, "utf8") - Buffer.byteLength(vDiff, "utf8") - 2_048;
