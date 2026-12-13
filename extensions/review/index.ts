@@ -26,7 +26,11 @@
  *   (correctness first) and the report discloses the coverage.
  * - Stage 2 (verify): one adversarial subagent re-traces every merged
  *   candidate against the diff and repo; only evidence-backed findings
- *   survive. Rejection requires a mechanism refutation (premise wrong, guard
+ *   survive. Its task is scoped to the candidate-relevant files' diffs with
+ *   their hunk windows attached (the same head start finders get) and runs
+ *   under the turn-economy rules — it used to re-read every region from
+ *   scratch against the whole, truncation-prone diff. Rejection requires a
+ *   mechanism refutation (premise wrong, guard
  *   prevents it, trigger unreachable, convention-compliant, not a defect) —
  *   scope doubt ("predates this change") may only downgrade, never reject:
  *   the A/B on code-review-bench showed mechanism rejections were 10/10

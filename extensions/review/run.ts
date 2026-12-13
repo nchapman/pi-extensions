@@ -587,6 +587,100 @@ const STATE_MAX_BYTES = 1_000_000;
  * named in the skipped note) — the read itself is bounded and cheap. */
 const ATTACH_MAX_BYTES = 4_000_000;
 
+/** The changed files a verifier's candidates actually name, in diff order.
+ * Scoping the verifier's diff to these (instead of every changed file) keeps
+ * its task dense and under the byte cap, so fitTask stops truncating the very
+ * region a candidate references on large reviews. Scopes only when EVERY
+ * candidate path matches a changed file: a single unmatched path (finder
+ * hallucination or normalization drift) falls back to the full diff so that
+ * candidate is never starved of its region — the old whole-diff task always
+ * carried it. The verifier keeps tool access to follow callers/guards beyond
+ * these files. */
+export function selectCandidateFiles(files: DiffFile[], candidates: Finding[]): DiffFile[] {
+  const named = new Set(candidates.map((c) => c.file));
+  if (named.size === 0) return files;
+  const allMatch = [...named].every((p) => files.some((f) => f.path === p));
+  if (!allMatch) return files;
+  return files.filter((f) => named.has(f.path));
+}
+
+/** Guarded-read + budgeted attachment assembly, shared by finder and verifier.
+ * Reads each file's current contents (anchored, symlink-refusing), slices
+ * hunk-centered windows (whole file when small), and selects whole attachments
+ * under a byte budget so the composed task never truncates the diff to make
+ * room. `measure` returns the full task's byte size for a candidate attachment
+ * section; the loop drops the largest attachment until the task fits the cap
+ * (or nothing is attached). `headroom` is the bytes the task cap leaves after
+ * skeleton + diff + margin — attachments use only that headroom.
+ *
+ * Design cuts (moved here from the finder loop so both stages share them):
+ * - Sizes are BYTES, matching headroom and TASK_MAX_BYTES — a chars-based count
+ *   would silently overrun the cap on multibyte content and truncate the diff
+ *   we promised never to shrink.
+ * - Paths resolve against repoRoot, not cwd: git diff prints repo-root-relative
+ *   paths and the session cwd may be a subdirectory.
+ * - The read is the same anchored, symlink-refusing one as guidelines/state — a
+ *   committed `leak -> ~/.ssh/…` must not ride the diff into a child task.
+ * - Files whose windows overflow the per-file cap, and files the guard refuses,
+ *   are named in the skipped note so the child knows what it is missing. Size
+ *   refusals are ordinary readable files ("read them if needed"); escape/non-
+ *   plain-file refusals get no invitation — advertising those as openable is
+ *   exactly backwards.
+ * - A missing file is a deletion (or eval's empty tree): absence is in the diff,
+ *   nothing to attach. A no-hunk diff (rename/mode-only) has no window anchor. */
+export async function assembleAttachments(opts: {
+  files: DiffFile[];
+  repoRoot: string;
+  attachChars: number;
+  headroom: number;
+  measure: (attachments: string) => number;
+  readFile: ReviewDeps["readFile"];
+}): Promise<string> {
+  if (opts.attachChars <= 0) return "";
+  const budget = Math.min(opts.attachChars, opts.headroom);
+  if (budget <= 0) return "";
+  const read: Array<{ path: string; label: string; size: number; content: string }> = [];
+  const oversized: string[] = [];
+  const refusedFiles: string[] = [];
+  for (const f of opts.files) {
+    const r = await readRepoFile(opts.repoRoot, path.join(opts.repoRoot, f.path), ATTACH_MAX_BYTES, opts.readFile);
+    if (r.kind === "refused") {
+      (r.reason === "too-large" ? oversized : refusedFiles).push(f.path);
+      continue;
+    }
+    if (r.kind === "missing") continue;
+    const piece = sliceAttachment(r.content, hunkRanges(f.text));
+    if (piece) {
+      read.push({
+        path: f.path,
+        label: piece.label,
+        size: Buffer.byteLength(piece.content, "utf8"),
+        content: piece.content,
+      });
+    } else if (hunkRanges(f.text).length > 0) {
+      oversized.push(f.path);
+    }
+  }
+  if (read.length === 0 && oversized.length === 0 && refusedFiles.length === 0) return "";
+  // Charge the rendered section, not just file bodies — per-file headers and
+  // the preamble are real bytes, and dozens of files can overflow any fixed
+  // margin. Compose, measure, drop the largest attachment, repeat.
+  let candidates = read;
+  let section = "";
+  for (;;) {
+    const sel = selectAttachments(
+      candidates.map(({ path: p, size }) => ({ path: p, size })),
+      budget,
+    );
+    const kept = candidates.filter((f) => sel.attached.includes(f.path));
+    section = renderAttachments(kept, [...sel.skipped, ...oversized], refusedFiles);
+    if (opts.measure(section) <= TASK_MAX_BYTES || kept.length === 0) break;
+    const largest = kept.reduce((a, b) => (b.size > a.size ? b : a));
+    candidates = candidates.filter((f) => f !== largest);
+  }
+  return section;
+}
+
 /** Track spawned children so a session shutdown can kill the whole pipeline —
  * an orphaned child burns tokens with nobody consuming the result. */
 export function trackedSpawn(inner: SpawnFn): { spawnFn: SpawnFn; killAll: () => number } {
@@ -865,16 +959,15 @@ export async function runReview(opts: {
   // current contents (whole file when small), so every changed region rides
   // in the task regardless of file size. The finder's first tool calls are
   // re-reads of exactly these regions; paying for them up front gives every
-  // lens the same head start instead of four independent discoveries. Never
-  // shrinks the diff: attachments use only the headroom the task byte cap
-  // leaves, so fitTask never truncates the diff to make room. A missing file
-  // is a deletion (or eval's empty tree) — absence is in the diff, nothing to
-  // attach; a no-hunk file diff (rename/mode-only) has nothing to anchor a
-  // window on.
+  // lens the same head start instead of four independent discoveries. The
+  // guarded reads, byte budget, and never-shrink-the-diff drop loop live in
+  // assembleAttachments (shared with the verifier).
   const attachments: string[] = [];
   for (let i = 0; i < chunks.length; i++) {
-    attachments.push("");
-    if (config.attachChars <= 0) continue;
+    if (config.attachChars <= 0) {
+      attachments.push("");
+      continue;
+    }
     const skeleton = finderTask({
       lens: FINDER_LENSES[0],
       chunkIndex: i,
@@ -888,84 +981,28 @@ export async function runReview(opts: {
       Buffer.byteLength(skeleton, "utf8") -
       Buffer.byteLength(chunkText(i), "utf8") -
       2_048; /* truncation-note margin */
-    const budget = Math.min(config.attachChars, headroom);
-    if (budget <= 0) continue;
-    // Sizes are BYTES, matching headroom and TASK_MAX_BYTES — a chars-based
-    // count would silently overrun the task cap on multibyte content (em-dashes
-    // in comments are 3 bytes counted as 1) and truncate the diff we promised
-    // never to shrink. Paths resolve against repoRoot, not cwd: git diff
-    // prints repo-root-relative paths, and the session cwd may be a
-    // subdirectory. The read is the same anchored, symlink-refusing one as
-    // guidelines/state — a committed `leak -> ~/.ssh/…` shows up as a normal
-    // file entry with hunks, and must not ride the diff into finder tasks
-    // (byte bound 4x the char cap keeps legit multibyte content eligible).
-    // Files whose windows overflow the per-file cap are named
-    // in the skipped note — a finder that knows what it is missing reads it.
-    // Files the guard refuses (symlink escape, not a plain file, over the
-    // byte bound) land in the same skipped note as oversized windows — the
-    // finder must know what it is missing either way. The bound is generous
-    // (ATTACH_MAX_BYTES, not the char cap): window extraction needs the
-    // whole file, and refusing a 300KB source over a 3-line change would
-    // drop exactly the hunk context the attachment exists to provide.
-    const read: Array<{ path: string; label: string; size: number; content: string }> = [];
-    const oversized: string[] = [];
-    const refusedFiles: string[] = [];
-    for (const f of chunks[i].files) {
-      const r = await readRepoFile(repoRoot, path.join(repoRoot, f.path), ATTACH_MAX_BYTES, deps.readFile);
-      if (r.kind === "refused") {
-        // Size refusals are ordinary readable files — they belong with the
-        // budget skips ("read them if needed") so the finder still knows it
-        // can open them. Escape/non-plain-file refusals go to the no-invitation
-        // list: advertising those paths as openable is exactly backwards.
-        (r.reason === "too-large" ? oversized : refusedFiles).push(f.path);
-        continue;
-      }
-      if (r.kind === "missing") continue;
-      const content = r.content;
-      const piece = sliceAttachment(content, hunkRanges(f.text));
-      if (piece) {
-        read.push({
-          path: f.path,
-          label: piece.label,
-          size: Buffer.byteLength(piece.content, "utf8"),
-          content: piece.content,
-        });
-      } else if (hunkRanges(f.text).length > 0) {
-        oversized.push(f.path);
-      }
-    }
-    if (read.length === 0 && oversized.length === 0 && refusedFiles.length === 0) continue;
-    // Charge the rendered section, not just file bodies — per-file headers and
-    // the preamble are real bytes, and dozens of files can overflow any fixed
-    // margin. Compose, measure, drop the largest attachment, repeat: the
-    // composed task fits the cap or nothing is attached — the diff never
-    // truncates to make room.
-    let candidates = read;
-    let section = "";
-    for (;;) {
-      const sel = selectAttachments(
-        candidates.map(({ path: p, size }) => ({ path: p, size })),
-        budget,
-      );
-      const kept = candidates.filter((f) => sel.attached.includes(f.path));
-      section = renderAttachments(kept, [...sel.skipped, ...oversized], refusedFiles);
-      const taskBytes = Buffer.byteLength(
-        finderTask({
-          lens: FINDER_LENSES[0],
-          chunkIndex: i,
-          chunkCount: chunks.length,
-          diffText: chunkText(i),
-          guidelines,
-          priorFindings,
-          attachments: section,
-        }),
-        "utf8",
-      );
-      if (taskBytes <= TASK_MAX_BYTES || kept.length === 0) break;
-      const largest = kept.reduce((a, b) => (b.size > a.size ? b : a));
-      candidates = candidates.filter((f) => f !== largest);
-    }
-    attachments[i] = section;
+    attachments.push(
+      await assembleAttachments({
+        files: chunks[i].files,
+        repoRoot,
+        attachChars: config.attachChars,
+        headroom,
+        readFile: deps.readFile,
+        measure: (section) =>
+          Buffer.byteLength(
+            finderTask({
+              lens: FINDER_LENSES[0],
+              chunkIndex: i,
+              chunkCount: chunks.length,
+              diffText: chunkText(i),
+              guidelines,
+              priorFindings,
+              attachments: section,
+            }),
+            "utf8",
+          ),
+      }),
+    );
   }
 
   // Stage 1: finders.
@@ -1071,6 +1108,27 @@ export async function runReview(opts: {
   if (candidates.length > 0 && config.verify) {
     deps.notify(`Verifying ${candidates.length} candidate finding(s)…`, "info");
     const vAgent = verifyAgent({ diffOnly: config.diffOnly });
+    // Scope the verifier's diff to the files its candidates name and attach
+    // their hunk windows — the same head start finders get. The old whole-diff-
+    // no-attachments task made the verifier re-read every region from scratch
+    // and let fitTask truncate the very region a candidate references on large
+    // reviews. Scoping frees the byte headroom the attachments then use.
+    const relevantFiles = selectCandidateFiles(files, candidates);
+    const vDiff = relevantFiles.map((f) => f.text).join("\n");
+    const vSkeleton = verifyTask({ diffText: "", guidelines, checkOutput, priorFindings, candidates });
+    const vHeadroom = TASK_MAX_BYTES - Buffer.byteLength(vSkeleton, "utf8") - Buffer.byteLength(vDiff, "utf8") - 2_048;
+    const vAttachments = await assembleAttachments({
+      files: relevantFiles,
+      repoRoot,
+      attachChars: config.attachChars,
+      headroom: vHeadroom,
+      readFile: deps.readFile,
+      measure: (section) =>
+        Buffer.byteLength(
+          verifyTask({ diffText: vDiff, guidelines, checkOutput, priorFindings, candidates, attachments: section }),
+          "utf8",
+        ),
+    });
     const { task: vTask } = fitTask(
       (diff) =>
         verifyTask({
@@ -1079,8 +1137,9 @@ export async function runReview(opts: {
           checkOutput,
           priorFindings,
           candidates,
+          attachments: vAttachments || undefined,
         }),
-      files.map((f) => f.text).join("\n"),
+      vDiff,
     );
     try {
       const vPlan = childModelPlan(config.verifyModel ?? config.model ?? vAgent.model, deps.sessionModel);

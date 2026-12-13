@@ -59,7 +59,9 @@ Start from the diff. Form specific review questions (Where is this called? Is th
 /** Output-token economy: generation speed is the wall-clock floor of this
  * pipeline (measured ~30k output tokens per finder child dominating its
  * runtime), so intermediate narration and serial tool calls are the cost
- * center — not thinking, which the default model runs without. */
+ * center — not thinking, which the default model runs without. Shared by
+ * finder and verifier: the verifier's re-trace is the same kind of agent loop,
+ * so it runs under the same discipline. */
 const TURN_ECONOMY_RULES = `## Turn economy
 
 Your generated tokens are the wall-clock cost of this review. In intermediate turns, emit tool calls only — no preamble, no narration of what you are about to check, no summaries of what you just read. Do not re-read anything already in this task — the diff, any attached file contents, or prior tool results. Batch every independent tool call into one turn instead of serializing them. All writing happens once, at the end, in the JSON.`;
@@ -132,6 +134,8 @@ ${retrace}
 
 ${EVIDENCE_RULES}
 
+${TURN_ECONOMY_RULES}
+
 ## Output
 
 Return exactly one \`\`\`json block: an array of verdicts, one per candidate id:
@@ -186,13 +190,18 @@ export function finderTask(opts: {
   return parts.join("\n\n");
 }
 
-/** Build the adversarial verification prompt presented to the verify subagent with candidate findings. */
+/** Build the adversarial verification prompt presented to the verify subagent
+ * with candidate findings. `attachments` carries hunk-windowed current contents
+ * of the candidate-relevant files — the same head start finders get, so the
+ * verifier re-traces from attached context instead of re-reading every region. */
 export function verifyTask(opts: {
   diffText: string;
   guidelines: string;
   checkOutput: string;
   priorFindings: string;
   candidates: Finding[];
+  /** Rendered attachment section (current contents of candidate-relevant files). */
+  attachments?: string;
 }): string {
   const list = opts.candidates
     .map(
@@ -208,6 +217,7 @@ export function verifyTask(opts: {
     parts.push(`## Findings repeated from the previous review (verify they still hold)\n${opts.priorFindings}`);
   }
   if (opts.checkOutput) parts.push(`## Output of the repo's own check command\n${opts.checkOutput}`);
+  if (opts.attachments) parts.push(opts.attachments);
   parts.push(`## The diff\n${opts.diffText}`);
   // Same sandwich: restate the objective after the payload.
   parts.push(`Verdict every candidate: one JSON array of {id, verdict, reason} — evidence, not inference.`);

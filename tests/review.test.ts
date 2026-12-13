@@ -6,6 +6,7 @@ import { EventEmitter as EE } from "node:events";
 import { describe, expect, it } from "vitest";
 import {
   applyVerdicts,
+  assembleAttachments,
   chunkDiffFiles,
   collectGuidelines,
   extractReviewGuidelines,
@@ -35,10 +36,13 @@ import {
   renderReport,
   runReview,
   type ReviewConfig,
+  selectCandidateFiles,
   splitDiffFiles,
   syntheticNewFileDiff,
   trackedSpawn,
   truncateUtf8Bytes,
+  TASK_MAX_BYTES,
+  type DiffFile,
   verifyAgent,
   verifyTask,
   type Verdict,
@@ -1253,6 +1257,78 @@ describe("verdicts", () => {
   });
 });
 
+describe("selectCandidateFiles", () => {
+  const file = (p: string): DiffFile => ({ path: p, text: `diff --git a/${p} b/${p}`, chars: 10 });
+  it("selects the files candidates name, in diff order", () => {
+    const files = [file("a.ts"), file("b.ts"), file("c.ts")];
+    const candidates = [finding({ file: "c.ts" }), finding({ file: "a.ts" })];
+    expect(selectCandidateFiles(files, candidates).map((f) => f.path)).toEqual(["a.ts", "c.ts"]);
+  });
+  it("falls back to all files when no candidate path matches a changed file", () => {
+    const files = [file("a.ts"), file("b.ts")];
+    expect(selectCandidateFiles(files, [finding({ file: "hallucinated.ts" })])).toEqual(files);
+  });
+  it("falls back to the full diff when ANY candidate path is unmatched, so no candidate is starved", () => {
+    const files = [file("a.ts"), file("b.ts")];
+    // a.ts matches, b.ts is a changed file the finder mis-spelled — scoping to
+    // just a.ts would drop b.ts's region from the verifier's task.
+    const candidates = [finding({ file: "a.ts" }), finding({ file: "typo/b.ts" })];
+    expect(selectCandidateFiles(files, candidates)).toEqual(files);
+  });
+});
+
+describe("assembleAttachments", () => {
+  const hunkDiff = (p: string) =>
+    [`diff --git a/${p} b/${p}`, "--- a/" + p, "+++ b/" + p, "@@ -1,1 +1,1 @@", "-old", "+new"].join("\n");
+  const df = (p: string): DiffFile => ({ path: p, text: hunkDiff(p), chars: 40 });
+  const base = { repoRoot: "/repo", attachChars: 64_000, headroom: 64_000 };
+
+  it("attaches a small changed file's current contents", async () => {
+    const section = await assembleAttachments({
+      ...base,
+      files: [df("a.ts")],
+      readFile: async (p: string) => (p === "/repo/a.ts" ? "const A = 1;\n" : undefined),
+      measure: (s: string) => Buffer.byteLength(s, "utf8"),
+    });
+    expect(section).toContain("### a.ts");
+    expect(section).toContain("const A = 1;");
+  });
+
+  it("drops the largest attachment when the composed task would overflow the cap — never the diff", async () => {
+    const big = "BIGCONTENT\n" + "x\n".repeat(100);
+    const section = await assembleAttachments({
+      ...base,
+      files: [df("big.ts"), df("small.ts")],
+      readFile: async (p: string) => (p === "/repo/big.ts" ? big : p === "/repo/small.ts" ? "S\n" : undefined),
+      // The task fits only once the big attachment is gone.
+      measure: (s: string) => (s.includes("BIGCONTENT") ? TASK_MAX_BYTES + 1 : Buffer.byteLength(s, "utf8")),
+    });
+    expect(section).toContain("### small.ts");
+    expect(section).not.toContain("BIGCONTENT");
+  });
+
+  it("names a file whose window overflows the per-file cap instead of attaching a partial", async () => {
+    const huge = Array.from({ length: 2000 }, () => "y".repeat(500)).join("\n");
+    const section = await assembleAttachments({
+      ...base,
+      files: [df("big.ts")],
+      readFile: async () => huge,
+      measure: (s: string) => Buffer.byteLength(s, "utf8"),
+    });
+    expect(section).toContain("over budget");
+    expect(section).toContain("big.ts");
+    expect(section).not.toContain("yyyy"); // no partial window attached
+  });
+
+  it("returns empty when attaching is disabled or there is no headroom", async () => {
+    const readFile = async () => "const A = 1;\n";
+    const measure = (s: string) => Buffer.byteLength(s, "utf8");
+    expect(await assembleAttachments({ ...base, attachChars: 0, files: [df("a.ts")], readFile, measure })).toBe("");
+    expect(await assembleAttachments({ ...base, headroom: 0, files: [df("a.ts")], readFile, measure })).toBe("");
+    expect(await assembleAttachments({ ...base, files: [], readFile, measure })).toBe("");
+  });
+});
+
 describe("planFinderRuns", () => {
   it("keeps everything under the cap", () => {
     const runs = planFinderRuns(2, ["correctness", "security", "robustness"], 8);
@@ -1309,6 +1385,13 @@ describe("prompts", () => {
     expect(v).not.toContain("## Deciding what to report");
   });
 
+  it("verifier runs under turn economy — narration and serial tool calls are its wall-clock cost too", () => {
+    const v = verifyAgent().instructions;
+    expect(v).toContain("## Turn economy");
+    expect(v).toContain("emit tool calls only");
+    expect(v).toContain("Batch every independent tool call into one turn");
+  });
+
   it("finder task embeds diff, guidelines, prior findings, and lens", () => {
     const task = finderTask({
       lens: { id: "correctness", name: "Correctness and logic", focus: "bugs" },
@@ -1347,6 +1430,27 @@ describe("prompts", () => {
     // The verifier, conversely, is told to verdict its numbered candidates.
     expect(task).toContain("Verdict every candidate: one JSON array of {id, verdict, reason}");
     expect(verifyAgent().name).toBe("review-verify");
+  });
+
+  it("verify task renders attachments before the diff and keeps the verifier contract", () => {
+    const task = verifyTask({
+      diffText: "THE-DIFF",
+      guidelines: "",
+      checkOutput: "",
+      priorFindings: "",
+      candidates: [finding()],
+      attachments: renderAttachments([{ path: "src/a.ts", content: "const A = 1;" }], []),
+    });
+    // Reference material sits between the context sections and the diff, the
+    // same ordering finders get — the verifier consults it before re-reading.
+    expect(task.indexOf("Current contents of the changed files")).toBeGreaterThan(
+      task.indexOf("# Verify code-review findings"),
+    );
+    expect(task.indexOf("Current contents of the changed files")).toBeLessThan(task.indexOf("## The diff"));
+    expect(task).toContain("const A = 1;");
+    // The closing restatement stays the VERIFIER's contract, not the finder's.
+    expect(task).toContain("Verdict every candidate: one JSON array of {id, verdict, reason}");
+    expect(task).not.toContain("one JSON array of findings");
   });
 
   it("diffOnly prompts disclose the missing tree instead of asserting one", () => {
@@ -2981,5 +3085,59 @@ describe("runReview", () => {
     });
     expect(seen).toHaveLength(1);
     expect(seen[0]).toContain("typecheck: 2 errors");
+  });
+
+  it("scopes the verifier diff to candidate files and attaches their windows", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "review-verify-scope-"));
+    mkdirSync(path.join(root, "src"), { recursive: true });
+    writeFileSync(path.join(root, "src", "a.ts"), "const A = 'WINDOW-A';\n");
+    writeFileSync(path.join(root, "src", "b.ts"), "const B = 'UNRELATED-B';\n");
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "index 111..222 100644",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,1 +1,1 @@",
+      "-const oldA = 0;",
+      "+const A = 1;",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "index 333..444 100644",
+      "--- a/src/b.ts",
+      "+++ b/src/b.ts",
+      "@@ -1,1 +1,1 @@",
+      "-const oldB = 0;",
+      "+const B = 1;",
+    ].join("\n");
+    const seen: string[] = [];
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic")) {
+        return '```json\n[{"file":"src/a.ts","line":2,"severity":"important","title":"T","detail":"D"}]\n```';
+      }
+      if (task.startsWith("# Verify")) {
+        seen.push(task);
+        return '```json\n[{"id":1,"verdict":"confirmed","reason":"traced"}]\n```';
+      }
+      return "[]";
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: `${root}\n`, stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    await runReview({
+      cwd: root,
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn, readFile: realReadFile }) as never,
+    });
+    expect(seen).toHaveLength(1);
+    // The candidate's file rides as an attached window plus its scoped diff.
+    expect(seen[0]).toContain("### src/a.ts");
+    expect(seen[0]).toContain("WINDOW-A");
+    expect(seen[0]).toContain("+const A = 1;");
+    // The unrelated changed file is neither attached nor in the verifier's diff
+    // (the verifier still has tools to follow callers into it if a claim needs).
+    expect(seen[0]).not.toContain("UNRELATED-B");
+    expect(seen[0]).not.toContain("b/src/b.ts");
   });
 });
