@@ -50,6 +50,13 @@
  *   commit get compact summaries in context with full reports written to `.pi/review/`.
  *   Both outputs ask for triage, not fix-everything: suggestions are nonblocking,
  *   and a follow-up is for substantive fixes, not a loop until zero findings.
+ * - Two assurance modes, thorough by default: `mode` (tool param, `--mode`/`--fast`
+ *   on /review, `PI_REVIEW_MODE` env; flag > env > thorough). `thorough` is the
+ *   full four-lens find → verify → report pipeline. `fast` sheds to correctness +
+ *   security, skips verification (findings unverified) and the check command (its
+ *   only consumer is the verifier), and reads priors without writing them so a
+ *   quick pass never overwrites a thorough snapshot. The report and tool summary
+ *   name the mode so a fast pass is never mistaken for a thorough one.
  * - Any directory is reviewable, not just the session cwd: `--cwd <dir>` (or a
  *   path-shaped token like ~/Code/foo) on /review and the tool's cwd param pick
  *   the repo; finder/verifier children spawn with their working directory at the
@@ -110,7 +117,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { defaultSpawn } from "../subagents";
 import { parseReviewArgs, parseReviewConfig, foreignCheckAllowed, resolveInvocation, resolveReviewCwd } from "./config";
-import type { ReviewConfig } from "./config";
+import type { ReviewConfig, ReviewMode } from "./config";
 import { defaultGit, dirsOrMissing, reviewDeps, runReview, summarizeForTool, trackedSpawn } from "./run";
 import type { ReviewDeps } from "./run";
 
@@ -225,7 +232,7 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
         return;
       }
       const { reviewCwd } = prepared;
-      const { model, verifyModel } = resolveInvocation(parsed, config);
+      const { model, verifyModel, mode } = resolveInvocation(parsed, config);
       const full = reviewDeps(reviewCwd, {
         notify: (message, level) => ctx.ui.notify(message, level),
         sessionModel: ctx.model,
@@ -233,13 +240,13 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
         spawnFn: tracked.spawnFn,
       });
       ctx.ui.notify(
-        `Starting code review${prepared.foreign ? ` of ${reviewCwd}` : ""}${model ? ` (${model}${verifyModel && verifyModel !== model ? `, verify: ${verifyModel}` : ""})` : ""}…`,
+        `Starting code review${prepared.foreign ? ` of ${reviewCwd}` : ""}${mode === "fast" ? " [fast mode]" : ""}${model ? ` (${model}${verifyModel && verifyModel !== model ? `, verify: ${verifyModel}` : ""})` : ""}…`,
         "info",
       );
       try {
         const result = await runReview({
           cwd: reviewCwd,
-          config: { ...prepared.config, model, verifyModel },
+          config: { ...prepared.config, model, verifyModel, mode },
           target: parsed.target,
           deps: full,
           ...(prepared.note ? { notes: [prepared.note] } : {}),
@@ -259,9 +266,9 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
     name: "review",
     label: "Review",
     description:
-      "Run the multi-lens code-review pipeline (correctness, security, robustness, tests finders over a diff, adversarial verification of the merged candidates, then a deterministic merge) on local changes. Use it to review your own work before committing or when asked to review changes. target defaults to commits ahead of upstream plus uncommitted and untracked work; 'staged', 'tree' (uncommitted only), a ref like 'main', or a range like 'HEAD~3..HEAD' override. A directory that is not a git repository is reviewed as its whole tree (no target or 'tree'). cwd is the directory of the repo to review — absolute, ~/-relative, or relative to the session cwd; default is the session cwd, so pass cwd to review another project (e.g. ~/Code/<project>) without cd-ing to it. Returns one line per finding (severity, location, title); the full report with details and recommendations is written to <repo>/.pi/review/<callId>.md (path included in the result) — read it for any finding you act on. Triage findings rather than implementing every suggestion: suggestions are nonblocking and may be declined with a brief reason. Normally use at most one follow-up review for substantive fixes; do not loop until zero findings.",
+      "Run the multi-lens code-review pipeline (correctness, security, robustness, tests finders over a diff, adversarial verification of the merged candidates, then a deterministic merge) on local changes. Use it to review your own work before committing or when asked to review changes. mode is 'thorough' (default — full four-lens find + verify) or 'fast' (correctness + security lenses only, verification skipped, findings unverified) for a quick lower-assurance pass mid-iteration; prefer thorough before committing. target defaults to commits ahead of upstream plus uncommitted and untracked work; 'staged', 'tree' (uncommitted only), a ref like 'main', or a range like 'HEAD~3..HEAD' override. A directory that is not a git repository is reviewed as its whole tree (no target or 'tree'). cwd is the directory of the repo to review — absolute, ~/-relative, or relative to the session cwd; default is the session cwd, so pass cwd to review another project (e.g. ~/Code/<project>) without cd-ing to it. Returns one line per finding (severity, location, title); the full report with details and recommendations is written to <repo>/.pi/review/<callId>.md (path included in the result) — read it for any finding you act on. Triage findings rather than implementing every suggestion: suggestions are nonblocking and may be declined with a brief reason. Normally use at most one follow-up review for substantive fixes; do not loop until zero findings.",
     promptSnippet:
-      "review — run the multi-lens review pipeline on a diff (default: ahead of upstream + working tree; or 'staged', 'tree', a ref, 'a..b'); cwd targets another project's directory; returns compact findings, full report on disk",
+      "review — run the multi-lens review pipeline on a diff (default: ahead of upstream + working tree; or 'staged', 'tree', a ref, 'a..b'); mode 'thorough' (default) or 'fast' (2 lenses, no verify); cwd targets another project's directory; returns compact findings, full report on disk",
     parameters: Type.Object({
       target: Type.Optional(
         Type.String({
@@ -273,6 +280,12 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
         Type.String({
           description:
             "Directory of the repo to review: an absolute path, ~/…, or a path relative to the session cwd. Default: the session cwd. Use it to review a different project than the one you are working in.",
+        }),
+      ),
+      mode: Type.Optional(
+        Type.String({
+          description:
+            "Assurance level: 'thorough' (default — four lenses + adversarial verification) or 'fast' (correctness + security lenses only, verification skipped, findings unverified). Use fast for a quick mid-iteration pass; thorough before committing.",
         }),
       ),
     }),
@@ -289,6 +302,18 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
           isError: true,
         };
       }
+      // The explicit mode param overrides env/default; an invalid value fails
+      // loudly rather than silently falling back (a typo'd mode must not run
+      // thorough when the caller asked for fast, or vice versa).
+      const modeParam = params.mode?.trim().toLowerCase();
+      if (modeParam && modeParam !== "thorough" && modeParam !== "fast") {
+        return {
+          content: [{ type: "text" as const, text: "review: mode must be 'thorough' or 'fast'" }],
+          details: { findingCount: 0 },
+          isError: true,
+        };
+      }
+      if (modeParam) parsed.mode = modeParam as ReviewMode;
       const prepared = await prepareReviewDirectory(
         sessionCwd,
         params.cwd?.trim() || parsed.cwd, // blank cwd defers to a path-shaped target, never silently drops it
@@ -321,7 +346,7 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
           isError: true,
         };
       }
-      const { model, verifyModel } = resolveInvocation(parsed, config);
+      const { model, verifyModel, mode } = resolveInvocation(parsed, config);
       const full = reviewDeps(reviewCwd, {
         notify: () => {}, // progress chatter is for humans; the tool result carries what matters
         sessionModel: ctx.model,
@@ -331,7 +356,7 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
       try {
         const result = await runReview({
           cwd: reviewCwd,
-          config: { ...prepared.config, model, verifyModel },
+          config: { ...prepared.config, model, verifyModel, mode },
           target: parsed.target,
           deps: full,
           signal,

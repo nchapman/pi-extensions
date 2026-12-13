@@ -17,7 +17,7 @@ import {
   sumUsages,
 } from "../subagents";
 import { collectGuidelines, readRepoFile } from "./config";
-import type { ReviewConfig, TargetSpec } from "./config";
+import type { ReviewConfig, ReviewMode, TargetSpec } from "./config";
 import {
   chunkDiffFiles,
   fitTask,
@@ -160,6 +160,8 @@ export interface ReviewResult {
   coverage: { errors: string[]; uncoveredFiles: string[]; lensCoverage: Record<number, string[]> };
   usage?: ChildUsage;
   findingCount: number;
+  /** Assurance level the review ran at (thorough or fast) — for disclosure. */
+  mode: ReviewMode;
 }
 
 /** Pre-assembled review input — the eval harness drives the exact production
@@ -492,6 +494,8 @@ export function renderReport(opts: {
   targetLabel: string;
   /** Verification opted out via PI_REVIEW_VERIFY=0 — disclosed, not silent. */
   verifySkipped?: boolean;
+  /** Assurance level — fast mode gets its own reduced-coverage disclosure. */
+  mode?: ReviewMode;
   reviewedFiles: string[];
   /** Files in chunks no finder covered (child cap or failures) — disclosed, never listed as reviewed. */
   uncoveredFiles: string[];
@@ -509,6 +513,11 @@ export function renderReport(opts: {
   const lines: string[] = [];
   const sev = (s: Severity) => ({ critical: "🔴 Critical", important: "🟠 Important", suggestion: "🟡 Suggestion" })[s];
   lines.push(`# Code review — ${opts.targetLabel}`);
+  if (opts.mode === "fast")
+    lines.push(
+      "",
+      "> ⚡ Fast mode: correctness + security lenses only, verification skipped — findings are **unverified**, lower assurance than a thorough review.",
+    );
   if (bundle.findings.length === 0) {
     const rejectedNote = bundle.rejected.length
       ? ` ${bundle.rejected.length} candidate(s) were rejected by verification.`
@@ -516,7 +525,7 @@ export function renderReport(opts: {
     lines.push("", `**No actionable findings.**${rejectedNote}`);
   } else {
     if (bundle.unverified) lines.push("", "> ⚠️ Verification stage failed — findings below are **unverified**.");
-    else if (opts.verifySkipped)
+    else if (opts.verifySkipped && opts.mode !== "fast")
       lines.push("", "> ⚠️ Verification skipped (PI_REVIEW_VERIFY=0) — findings below are **unverified**.");
     let lastSev = "";
     for (const f of bundle.findings) {
@@ -858,6 +867,12 @@ export async function runReview(opts: {
   const { config, deps, signal } = opts;
   const now = deps.now ?? Date.now;
   const startedAt = now();
+  // Fast mode trades assurance for speed: shed lenses, skip verification (and
+  // the check command whose only consumer is the verifier), read priors but
+  // don't overwrite a thorough snapshot. PI_REVIEW_VERIFY=0 can still disable
+  // verification in thorough mode; it never re-enables it in fast.
+  const fast = config.mode === "fast";
+  const verifyEnabled = config.verify && !fast;
 
   // Pipeline notes start as the caller's wiring disclosures and gain
   // pipeline-internal ones (e.g. untracked files the read guard refused);
@@ -922,6 +937,7 @@ export async function runReview(opts: {
       findings: [],
       coverage: { errors: [], uncoveredFiles: [], lensCoverage: {} },
       findingCount: 0,
+      mode: config.mode,
       notes: [...pipelineNotes],
     };
   }
@@ -944,6 +960,7 @@ export async function runReview(opts: {
       findings: [],
       coverage: { errors: [], uncoveredFiles: [], lensCoverage: {} },
       findingCount: 0,
+      mode: config.mode,
       notes: [...pipelineNotes],
     };
   }
@@ -977,9 +994,15 @@ export async function runReview(opts: {
     if (priorFindings) priorNote = `Continuing from a previous review (${carried.length} finding(s) carried over).`;
   }
   let checkOutput = "";
-  if (config.checkCmd) {
+  // The check command exists only to feed the verifier; with no verification
+  // stage (fast mode, or thorough with PI_REVIEW_VERIFY=0) its output has no
+  // consumer, so skip the run and disclose rather than spend a child on output
+  // nobody reads.
+  if (config.checkCmd && verifyEnabled) {
     deps.notify(`Running check command: ${config.checkCmd}`, "info");
     checkOutput = (await deps.shell(config.checkCmd)) ?? "(check command produced no output)";
+  } else if (config.checkCmd) {
+    pipelineNotes.push(`check command skipped (${config.checkCmd}): no verification stage to consume its output`);
   }
 
   // Stage 0d: chunk on file boundaries with the effective budget.
@@ -1038,11 +1061,13 @@ export async function runReview(opts: {
   }
 
   // Stage 1: finders.
-  // One configuration — every lens, every review. Tiers are gone: the eval
-  // showed the four-lens set is the quality floor worth paying for, and finders
-  // run in parallel so the marginal lens costs tokens, not wall time.
-  const lensIds = FINDER_LENSES.map((l) => l.id);
-  const lenses = new Map(FINDER_LENSES.map((l) => [l.id, l]));
+  // Thorough runs every lens — the eval showed the four-lens set is the quality
+  // floor worth paying for, and finders run in parallel so the marginal lens
+  // costs tokens, not wall time. Fast sheds to correctness + security (the two
+  // lenses that catch critical/important issues), disclosed as reduced coverage.
+  const activeLenses = fast ? FINDER_LENSES.slice(0, 2) : FINDER_LENSES;
+  const lensIds = activeLenses.map((l) => l.id);
+  const lenses = new Map(activeLenses.map((l) => [l.id, l]));
   const runs = planFinderRuns(chunks.length, lensIds, config.maxChildren);
   // Pre-flight abort check: an already-cancelled review spawns nothing.
   if (signal?.aborted) throw new Error("review aborted");
@@ -1137,7 +1162,7 @@ export async function runReview(opts: {
 
   // Stage 2: verify.
   let bundle: VerifiedBundle = { findings: candidates, rejected: [], unverified: false };
-  if (candidates.length > 0 && config.verify) {
+  if (candidates.length > 0 && verifyEnabled) {
     deps.notify(`Verifying ${candidates.length} candidate finding(s)…`, "info");
     const vAgent = verifyAgent({ diffOnly: config.diffOnly });
     const vPlan = childModelPlan(config.verifyModel ?? config.model ?? vAgent.model, deps.sessionModel);
@@ -1303,7 +1328,8 @@ export async function runReview(opts: {
   const reviewedFiles = chunks.map((chunk, i) => (coveredChunks.has(i) ? chunk.files.map((f) => f.path) : [])).flat();
   const report = renderReport({
     targetLabel: label,
-    verifySkipped: !config.verify,
+    verifySkipped: !verifyEnabled,
+    mode: config.mode,
     reviewedFiles,
     uncoveredFiles,
     skippedFiles: skipped,
@@ -1317,7 +1343,7 @@ export async function runReview(opts: {
   });
   const pipelineErrors = [...pipelineNotes, ...errors];
   const notesBlock = pipelineNotesBlock(pipelineErrors);
-  if (config.persist) {
+  if (config.persist && !fast) {
     try {
       // Never persist through a symlinked path — git preserves symlinks, so a
       // reviewed repo could commit `.pi -> ~/.ssh` or a symlinked
@@ -1342,6 +1368,7 @@ export async function runReview(opts: {
     },
     usage,
     findingCount: capped.length,
+    mode: config.mode,
     notes: pipelineErrors,
   };
 }
@@ -1380,6 +1407,8 @@ export function reviewDeps(cwd: string, overrides?: Partial<ReviewDeps>): Review
  * the context-cost discipline the eval header commits to. */
 export function summarizeForTool(result: ReviewResult, reportPath?: string): string {
   const lines: string[] = [];
+  if (result.mode === "fast")
+    lines.push("Fast mode: correctness + security lenses only, verification skipped — findings unverified.");
   const bySev = { critical: 0, important: 0, suggestion: 0 };
   for (const f of result.findings) bySev[f.severity]++;
   const counts = [

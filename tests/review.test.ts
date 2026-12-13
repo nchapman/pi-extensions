@@ -31,6 +31,7 @@ import {
   summarizeForTool,
   symlinkFree,
   parseReviewConfig,
+  parseReviewMode,
   parseVerdicts,
   partitionVerifyShards,
   planFinderRuns,
@@ -106,6 +107,7 @@ const CONFIG = (over: Partial<ReviewConfig> = {}): ReviewConfig => ({
   persist: false,
   untrackedMaxBytes: 256 * 1024,
   diffOnly: false,
+  mode: "thorough",
   ...over,
 });
 
@@ -552,6 +554,7 @@ describe("parseReviewConfig", () => {
       ],
       coverage: { errors: [], uncoveredFiles: [], lensCoverage: {} },
       findingCount: 2,
+      mode: "thorough" as const,
       notes: [],
     };
     const text = summarizeForTool(full, "/repo/.pi/review-report.md");
@@ -568,6 +571,7 @@ describe("parseReviewConfig", () => {
       findings: [],
       findingCount: 0,
       coverage: { errors: ["finder died"], uncoveredFiles: ["src/x.ts"], lensCoverage: {} },
+      mode: "thorough",
     });
     expect(gaps).toContain("No actionable findings.");
     expect(gaps).not.toContain("Triage:");
@@ -648,6 +652,29 @@ describe("parseReviewConfig", () => {
   });
 });
 
+describe("review mode config", () => {
+  it("defaults to thorough; PI_REVIEW_MODE=fast opts in; invalid/blank fall back", () => {
+    expect(parseReviewConfig({}).mode).toBe("thorough");
+    expect(parseReviewConfig({ PI_REVIEW_MODE: "fast" }).mode).toBe("fast");
+    expect(parseReviewConfig({ PI_REVIEW_MODE: "FAST" }).mode).toBe("fast");
+    expect(parseReviewConfig({ PI_REVIEW_MODE: "banana" }).mode).toBe("thorough");
+    expect(parseReviewConfig({ PI_REVIEW_MODE: "" }).mode).toBe("thorough");
+    expect(parseReviewMode("fast")).toBe("fast");
+    expect(parseReviewMode(undefined)).toBe("thorough");
+  });
+
+  it("parses --mode and --fast; rejects invalid or valueless --mode", () => {
+    expect(parseReviewArgs("--fast").mode).toBe("fast");
+    expect(parseReviewArgs("--mode fast").mode).toBe("fast");
+    expect(parseReviewArgs("--mode=thorough").mode).toBe("thorough");
+    expect(parseReviewArgs("tree --fast").mode).toBe("fast");
+    expect(parseReviewArgs("--mode bogus")).toMatchObject({
+      error: expect.stringContaining("--mode must be thorough or fast"),
+    });
+    expect(parseReviewArgs("--mode")).toMatchObject({ error: expect.stringContaining("--mode requires a mode") });
+  });
+});
+
 describe("parseReviewArgs", () => {
   it("empty means default target", () => {
     expect(parseReviewArgs("")).toEqual({ target: { kind: "default" } });
@@ -720,16 +747,29 @@ describe("parseReviewArgs", () => {
   });
 
   it("resolves invocation models flag > env knob > inherit", () => {
-    const envCfg = { model: "env-model" };
-    expect(resolveInvocation(parseReviewArgs(""), envCfg)).toEqual({ model: "env-model", verifyModel: undefined });
+    const envCfg = { model: "env-model", mode: "thorough" as const };
+    expect(resolveInvocation(parseReviewArgs(""), envCfg)).toEqual({
+      model: "env-model",
+      verifyModel: undefined,
+      mode: "thorough",
+    });
     expect(resolveInvocation(parseReviewArgs("--model flag-model"), envCfg)).toEqual({
       model: "flag-model",
       verifyModel: undefined,
+      mode: "thorough",
     });
-    expect(resolveInvocation(parseReviewArgs("--model a --verify-model b"), {})).toEqual({
+    expect(resolveInvocation(parseReviewArgs("--model a --verify-model b"), { mode: "thorough" as const })).toEqual({
       model: "a",
       verifyModel: "b",
+      mode: "thorough",
     });
+  });
+
+  it("resolves invocation mode flag > env knob > thorough default", () => {
+    expect(resolveInvocation(parseReviewArgs(""), { mode: "fast" as const }).mode).toBe("fast");
+    expect(resolveInvocation(parseReviewArgs("--fast"), { mode: "thorough" as const }).mode).toBe("fast");
+    expect(resolveInvocation(parseReviewArgs("--mode thorough"), { mode: "fast" as const }).mode).toBe("thorough");
+    expect(resolveInvocation(parseReviewArgs(""), { mode: "thorough" as const }).mode).toBe("thorough");
   });
 });
 
@@ -1552,6 +1592,19 @@ describe("renderReport", () => {
     expect(report).toContain("found by correctness");
   });
 
+  it("discloses fast mode and does not double-banner verification skipped", () => {
+    const report = renderReport({
+      ...base,
+      mode: "fast",
+      verifySkipped: true,
+      bundle: { findings: [finding()], rejected: [], unverified: false },
+    });
+    expect(report).toContain("Fast mode");
+    expect(report).toContain("unverified");
+    // the fast banner replaces the PI_REVIEW_VERIFY=0 banner — no double disclosure
+    expect(report).not.toContain("PI_REVIEW_VERIFY=0");
+  });
+
   it("treats suggestions as optional and discourages repeated reviews", () => {
     const report = renderReport({
       ...base,
@@ -1746,7 +1799,7 @@ describe("review tool", () => {
   const sandbox = mkdtempSync(path.join(tmpdir(), "review-tool-"));
   type ToolExecute = (
     id: string,
-    params: { target?: string; cwd?: string },
+    params: { target?: string; cwd?: string; mode?: string },
     signal?: AbortSignal,
     onUpdate?: unknown,
     ctx?: unknown,
@@ -1813,6 +1866,28 @@ describe("review tool", () => {
     } as never)) as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("--model requires a model name");
+  });
+
+  it("rejects an invalid mode param", async () => {
+    const { tools } = register();
+    const result = (await tools.get("review")!.execute("call_m", { mode: "bogus" }, undefined, undefined, {
+      cwd: sandbox,
+      model: null,
+    } as never)) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("mode must be 'thorough' or 'fast'");
+  });
+
+  it("runs fast mode via the mode param: two lenses, no verify, disclosed", async () => {
+    const { tools, spawn } = register();
+    const result = (await tools.get("review")!.execute("call_fast", { mode: "fast" }, undefined, undefined, {
+      cwd: sandbox,
+      model: null,
+    } as never)) as { content: Array<{ text: string }>; details: { findingCount: number } };
+    expect(result.content[0].text).toContain("Fast mode");
+    expect(result.details.findingCount).toBe(1);
+    expect(spawn.tasks.filter((t) => t.startsWith("# Code review"))).toHaveLength(2);
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(0);
   });
 
   /** Registration pinned to a given repo root: same wiring as register(),
@@ -3116,6 +3191,41 @@ describe("runReview", () => {
     expect(seen[0]).toContain("typecheck: 2 errors");
   });
 
+  it("skips the check command when verification is off (thorough) and discloses it", async () => {
+    let shellCalls = 0;
+    const spawn = fakeSpawn((task) =>
+      task.includes("Correctness and logic")
+        ? '```json\n[{"file":"src/a.ts","line":2,"severity":"suggestion","title":"S","detail":"D"}]\n```'
+        : "[]",
+    );
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ verify: false, checkCmd: "npm run check" }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({
+        git,
+        spawnFn: spawn,
+        shell: async () => {
+          shellCalls++;
+          return "x";
+        },
+      }) as never,
+    });
+    // no verifier to consume the output → the check child is never spawned
+    expect(shellCalls).toBe(0);
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(0);
+    expect(result.report).toContain("check command skipped");
+    expect(result.findingCount).toBe(1); // candidate passes through unverified
+  });
+
   it("scopes the verifier diff to candidate files and attaches their windows", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "review-verify-scope-"));
     mkdirSync(path.join(root, "src"), { recursive: true });
@@ -3509,5 +3619,58 @@ describe("runReview", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]).toContain("b/src/a.ts");
     expect(seen[0]).toContain("b/src/b.ts");
+  });
+
+  it("fast mode sheds to correctness+security, skips verify/check/state-write, reads priors, discloses", async () => {
+    const prior = JSON.stringify({
+      findings: [finding({ title: "Carried", severity: "suggestion" })],
+      target: "uncommitted changes",
+      savedAt: 1,
+    });
+    const spawn = fakeSpawn((task) =>
+      task.includes("Correctness and logic")
+        ? '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"Bug","detail":"D"}]\n```'
+        : "[]",
+    );
+    const written: Array<[string, string]> = [];
+    let shellCalls = 0;
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ mode: "fast", persist: true, checkCmd: "npm run check" }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({
+        git,
+        spawnFn: spawn,
+        shell: async () => {
+          shellCalls++;
+          return "check output";
+        },
+        readFile: async (p: string) => (p === "/repo/.pi/review-state.json" ? prior : undefined),
+        writeFile: async (p: string, d: string) => void written.push([p, d]),
+      }) as never,
+    });
+    const finderTasks = spawn.tasks.filter((t) => t.startsWith("# Code review"));
+    expect(finderTasks).toHaveLength(2);
+    expect(finderTasks.some((t) => t.includes("Correctness and logic"))).toBe(true);
+    expect(finderTasks.some((t) => t.includes("Security"))).toBe(true);
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(0);
+    // check command has no consumer without verification — skipped, disclosed
+    expect(shellCalls).toBe(0);
+    expect(result.report).toContain("check command skipped");
+    // priors read for continuity, but a fast pass never overwrites the snapshot
+    expect(spawn.tasks.some((t) => t.includes("Carried"))).toBe(true);
+    expect(written).toHaveLength(0);
+    expect(result.findingCount).toBe(1);
+    expect(result.mode).toBe("fast");
+    expect(result.report).toContain("Fast mode");
+    expect(summarizeForTool(result)).toContain("Fast mode");
   });
 });

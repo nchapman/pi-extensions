@@ -25,6 +25,23 @@ import path from "node:path";
  * this changes. */
 export const DEFAULT_REVIEW_MODEL = "yeti/qwen4-35b-a3b:off";
 
+/** Review assurance level. `thorough` (default) is the full four-lens find →
+ * adversarial verify → report pipeline. `fast` trades assurance for speed:
+ * correctness + security lenses only, no verification (findings unverified),
+ * no check command (its only consumer is the verifier), and priors read but
+ * not written so a quick pass never overwrites a thorough snapshot. */
+export type ReviewMode = "thorough" | "fast";
+
+/** Parse a mode value; anything but an explicit "fast" is thorough (the
+ * fail-open default convention — invalid/blank never throws). */
+export function parseReviewMode(raw: unknown): ReviewMode {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase() === "fast"
+    ? "fast"
+    : "thorough";
+}
+
 export interface ReviewConfig {
   /** Characters of diff per finder chunk (file-boundary aligned). */
   chunkChars: number;
@@ -67,6 +84,8 @@ export interface ReviewConfig {
    * tree the children cannot open — see finderAgent for why that lie
    * silences substantiation-obedient models. */
   diffOnly: boolean;
+  /** Assurance level (thorough default; fast skips verification + sheds lenses). */
+  mode: ReviewMode;
 }
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
@@ -117,6 +136,7 @@ export function parseReviewConfig(env: NodeJS.ProcessEnv): ReviewConfig {
         .trim()
         .toLowerCase(),
     ),
+    mode: parseReviewMode(env.PI_REVIEW_MODE),
   };
 }
 
@@ -139,22 +159,26 @@ export interface ParsedArgs {
   /** Child model overrides for this invocation (--model / --verify-model). */
   model?: string;
   verifyModel?: string;
+  /** Assurance override for this invocation (--mode / --fast). */
+  mode?: ReviewMode;
   /** A flag was given without a value — the caller must fail loudly. */
   error?: string;
 }
 
 const UNCOMMITTED_WORDS = new Set(["tree", "local", "uncommitted", "working"]);
 
-/** Effective models for one invocation: command-line flag over env
+/** Effective models and mode for one invocation: command-line flag over env
  * knob; when both are unset the model stays undefined and children inherit
- * (session model, else pi's global default). Pure so tests can pin precedence. */
+ * (session model, else pi's global default), and the mode falls to the config
+ * default (thorough). Pure so tests can pin precedence. */
 export function resolveInvocation(
   parsed: ParsedArgs,
-  config: Pick<ReviewConfig, "model" | "verifyModel">,
-): { model?: string; verifyModel?: string } {
+  config: Pick<ReviewConfig, "model" | "verifyModel" | "mode">,
+): { model?: string; verifyModel?: string; mode: ReviewMode } {
   return {
     model: parsed.model ?? config.model,
     verifyModel: parsed.verifyModel ?? config.verifyModel,
+    mode: parsed.mode ?? config.mode,
   };
 }
 
@@ -169,7 +193,7 @@ const isPathToken = (token: string) =>
   ["~", ".", ".."].includes(token) || /^(~\/|\.\.?\/)/.test(token) || path.isAbsolute(token);
 
 /**
- * Parse `/review [target] [--cwd <dir>] [--model <m>] [--verify-model <m>]`
+ * Parse `/review [target] [--cwd <dir>] [--model <m>] [--verify-model <m>] [--mode <m>|--fast]`
  * tokens: a first bare word picks the target — `tree`/`local`/`uncommitted`/
  * `working` mean uncommitted; `staged`/`cached` mean staged; a `a..b`/`a...b`
  * range; anything else is a ref (git validates it later and fails loudly).
@@ -177,7 +201,8 @@ const isPathToken = (token: string) =>
  * the directory to review instead of the session cwd; `--model=<m>`/`--model
  * <m>` and `--verify-model` override child models (flag form because refs and
  * model names both contain slashes — `origin/main` is a ref, `anthropic/
- * claude-...` a model).
+ * claude-...` a model). `--mode thorough|fast` (or `--fast`) picks the assurance
+ * level; an invalid mode value fails loudly.
  */
 export function parseReviewArgs(args: string): ParsedArgs {
   const tokens = args.split(/\s+/).filter(Boolean);
@@ -185,21 +210,37 @@ export function parseReviewArgs(args: string): ParsedArgs {
   let cwd: string | undefined;
   let model: string | undefined;
   let verifyModel: string | undefined;
+  let mode: ReviewMode | undefined;
   let error: string | undefined;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    const flag = /^(--cwd|--model|--verify-model)(?:=(.*))?$/.exec(token);
+    if (token === "--fast") {
+      mode = "fast";
+      continue;
+    }
+    const flag = /^(--cwd|--model|--verify-model|--mode)(?:=(.*))?$/.exec(token);
     if (flag) {
       const value = flag[2] ?? tokens[++i];
       if (!value || value.startsWith("--")) {
         const usage =
-          flag[1] === "--cwd" ? "a directory path (e.g. --cwd ~/Code/foo)" : "a model name (e.g. --model glm-5.3)";
+          flag[1] === "--cwd"
+            ? "a directory path (e.g. --cwd ~/Code/foo)"
+            : flag[1] === "--mode"
+              ? "a mode (thorough or fast)"
+              : "a model name (e.g. --model glm-5.3)";
         error = `${flag[1]} requires ${usage}`;
         break;
       }
       if (flag[1] === "--cwd") cwd ??= value;
       else if (flag[1] === "--model") model = value;
-      else verifyModel = value;
+      else if (flag[1] === "--mode") {
+        const m = value.toLowerCase();
+        if (m !== "thorough" && m !== "fast") {
+          error = "--mode must be thorough or fast";
+          break;
+        }
+        mode = m;
+      } else verifyModel = value;
       continue;
     }
     if (isPathToken(token)) {
@@ -221,7 +262,7 @@ export function parseReviewArgs(args: string): ParsedArgs {
     }
     target ??= { kind: "ref", ref: token };
   }
-  return { target: target ?? { kind: "default" }, cwd, model, verifyModel, ...(error ? { error } : {}) };
+  return { target: target ?? { kind: "default" }, cwd, model, verifyModel, mode, ...(error ? { error } : {}) };
 }
 
 /** Resolve a review-directory argument to an absolute path: `~`/`~/...`
