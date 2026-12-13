@@ -32,6 +32,7 @@ import {
   symlinkFree,
   parseReviewConfig,
   parseVerdicts,
+  partitionVerifyShards,
   planFinderRuns,
   renderReport,
   runReview,
@@ -1274,6 +1275,34 @@ describe("selectCandidateFiles", () => {
     // just a.ts would drop b.ts's region from the verifier's task.
     const candidates = [finding({ file: "a.ts" }), finding({ file: "typo/b.ts" })];
     expect(selectCandidateFiles(files, candidates)).toEqual(files);
+  });
+});
+
+describe("partitionVerifyShards", () => {
+  const file = (p: string): DiffFile => ({ path: p, text: `diff --git a/${p} b/${p}`, chars: 10 });
+  it("groups candidates by file and round-robins groups across shards, keeping global indices", () => {
+    const files = [file("a.ts"), file("b.ts"), file("c.ts")];
+    const candidates = [
+      finding({ file: "a.ts" }),
+      finding({ file: "b.ts" }),
+      finding({ file: "c.ts" }),
+      finding({ file: "a.ts" }),
+    ];
+    const shards = partitionVerifyShards(files, candidates, 2);
+    expect(shards).toHaveLength(2);
+    // groups a,b,c round-robin: a->shard0, b->shard1, c->shard0
+    expect(shards[0].entries.map((e) => e.index)).toEqual([0, 3, 2]);
+    expect(shards[1].entries.map((e) => e.index)).toEqual([1]);
+    expect(shards[0].files.map((f) => f.path)).toEqual(["a.ts", "c.ts"]);
+    expect(shards[1].files.map((f) => f.path)).toEqual(["b.ts"]);
+  });
+  it("collapses to one shard when maxShards is 1 or there is a single file group", () => {
+    const files = [file("a.ts"), file("b.ts")];
+    const candidates = [finding({ file: "a.ts" }), finding({ file: "b.ts" })];
+    expect(partitionVerifyShards(files, candidates, 1)).toHaveLength(1);
+    expect(
+      partitionVerifyShards([file("a.ts")], [finding({ file: "a.ts" }), finding({ file: "a.ts" })], 8),
+    ).toHaveLength(1);
   });
 });
 
@@ -3167,6 +3196,222 @@ describe("runReview", () => {
     expect(seen).toHaveLength(1);
     // The candidate names only src/a.ts, but with no working tree the verifier
     // must still see src/b.ts — a cross-file mechanism cannot be re-read.
+    expect(seen[0]).toContain("b/src/a.ts");
+    expect(seen[0]).toContain("b/src/b.ts");
+  });
+
+  it("verifies candidates in parallel file shards and maps verdicts back to global ids", async () => {
+    const diff = ["a", "b", "c"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          "index 111..222 100644",
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic")) {
+        return (
+          "```json\n" +
+          JSON.stringify([
+            { file: "src/a.ts", line: 2, severity: "critical", title: "A bug", detail: "D" },
+            { file: "src/b.ts", line: 2, severity: "important", title: "B bug", detail: "D" },
+            { file: "src/c.ts", line: 2, severity: "important", title: "C bug", detail: "D" },
+          ]) +
+          "\n```"
+        );
+      }
+      if (task.startsWith("# Verify")) {
+        // Each shard sees only its own file's scoped diff — route by it.
+        if (task.includes("b/src/a.ts")) return '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```';
+        if (task.includes("b/src/b.ts"))
+          return '```json\n[{"id":1,"verdict":"rejected","reason":"guard prevents b"}]\n```';
+        if (task.includes("b/src/c.ts"))
+          return '```json\n[{"id":1,"verdict":"downgraded","severity":"suggestion","reason":"low impact c"}]\n```';
+      }
+      return "[]";
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    // three file groups -> three parallel verifier children
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(3);
+    // a confirmed (critical), b rejected, c downgraded to suggestion — each
+    // shard's local id 1 mapped to the right global candidate.
+    expect(result.findings.map((f) => f.title)).toEqual(["A bug", "C bug"]);
+    expect(result.findings.find((f) => f.title === "C bug")!.severity).toBe("suggestion");
+    expect(result.findingCount).toBe(2);
+    expect(result.report).toContain("guard prevents b");
+  });
+
+  it("maps verdicts correctly when a shard holds multiple candidates (non-contiguous global ids)", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic"))
+        return (
+          "```json\n" +
+          JSON.stringify([
+            { file: "src/a.ts", line: 2, severity: "critical", title: "A1", detail: "D" },
+            { file: "src/a.ts", line: 50, severity: "important", title: "A2", detail: "D" },
+            { file: "src/b.ts", line: 2, severity: "important", title: "B", detail: "D" },
+          ]) +
+          "\n```"
+        );
+      if (task.startsWith("# Verify")) {
+        // shard0 = a.ts (local ids 1,2 -> global 1,2); shard1 = b.ts (local 1 -> global 3)
+        if (task.includes("b/src/a.ts"))
+          return '```json\n[{"id":1,"verdict":"confirmed","reason":"a1"},{"id":2,"verdict":"rejected","reason":"a2 refuted"}]\n```';
+        if (task.includes("b/src/b.ts")) return '```json\n[{"id":1,"verdict":"confirmed","reason":"b"}]\n```';
+      }
+      return "[]";
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ concurrency: 2 }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(2);
+    // A2 (local id 2 in shard0) rejected via global id 2; A1 and B survive.
+    expect(result.findings.map((f) => f.title)).toEqual(["A1", "B"]);
+    expect(result.findingCount).toBe(2);
+    expect(result.report).toContain("a2 refuted");
+  });
+
+  it("fails open per shard: a dead shard leaves its candidates unverified and disclosed", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          "--- a/src/" + n + ".ts",
+          "+++ b/src/" + n + ".ts",
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    const spawn = (() => {
+      const tasks: string[] = [];
+      const fn = ((_c: string, args: string[], _o: unknown) => {
+        const task = String(args[args.lastIndexOf("--") + 1]);
+        tasks.push(task);
+        if (task.includes("Correctness and logic"))
+          return childWithMessage(
+            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+          );
+        if (task.startsWith("# Verify")) {
+          if (task.includes("b/src/b.ts")) return childWithMessage("verifier crashed", 1);
+          return childWithMessage('```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```');
+        }
+        return childWithMessage("[]");
+      }) as SpawnFn & { tasks: string[] };
+      fn.tasks = tasks;
+      return fn;
+    })();
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(2);
+    // a verified, b kept unverified (fail-open) — neither dropped nor trusted
+    expect(result.findingCount).toBe(2);
+    expect(result.report).toContain("verification incomplete: 1 candidate(s) left unverified");
+    expect(result.coverage.errors.some((e) => e.includes("verifier shard") && e.includes("failed"))).toBe(true);
+    // a usable shard means no whole-bundle unverified banner
+    expect(result.report).not.toContain("Verification stage failed");
+  });
+
+  it("diffOnly keeps a single full-diff verifier even with candidates across files", async () => {
+    const seen: string[] = [];
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic"))
+        return '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":11,"severity":"important","title":"B","detail":"D"}]\n```';
+      if (task.startsWith("# Verify")) {
+        seen.push(task);
+        return '```json\n[{"id":1,"verdict":"confirmed","reason":"a"},{"id":2,"verdict":"confirmed","reason":"b"}]\n```';
+      }
+      return "[]";
+    });
+    await runReview({
+      cwd: "/repo",
+      config: CONFIG({ diffOnly: true }),
+      target: { kind: "default" },
+      deps: emptyDeps({ spawnFn: spawn }) as never,
+      provided: {
+        sections: [{ label: "fixture", text: SAMPLE_DIFF }],
+        repoRoot: "/tmp/empty",
+        targetLabel: "fixture",
+      },
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain("b/src/a.ts");
+    expect(seen[0]).toContain("b/src/b.ts");
+  });
+
+  it("falls back to a single full-diff verifier when a candidate path is unmatched", async () => {
+    const seen: string[] = [];
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic"))
+        return '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"ghost.ts","line":1,"severity":"important","title":"Ghost","detail":"D"}]\n```';
+      if (task.startsWith("# Verify")) {
+        seen.push(task);
+        return '```json\n[{"id":1,"verdict":"confirmed","reason":"a"},{"id":2,"verdict":"confirmed","reason":"ghost"}]\n```';
+      }
+      return "[]";
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    // unmatched ghost.ts forces the single-verifier full-diff fallback
+    expect(seen).toHaveLength(1);
     expect(seen[0]).toContain("b/src/a.ts");
     expect(seen[0]).toContain("b/src/b.ts");
   });

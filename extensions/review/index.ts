@@ -24,13 +24,15 @@
  *   findings as JSON. Lenses focus attention; chunks bound context; the
  *   child cap bounds spend — when the cap binds, chunks shed lenses
  *   (correctness first) and the report discloses the coverage.
- * - Stage 2 (verify): one adversarial subagent re-traces every merged
- *   candidate against the diff and repo; only evidence-backed findings
- *   survive. Its task is scoped to the candidate-relevant files' diffs with
- *   their hunk windows attached (the same head start finders get) and runs
- *   under the turn-economy rules — it used to re-read every region from
- *   scratch against the whole, truncation-prone diff. Rejection requires a
- *   mechanism refutation (premise wrong, guard
+ * - Stage 2 (verify): adversarial subagents re-trace the merged candidates
+ *   against the diff and repo; only evidence-backed findings survive.
+ *   Candidates are partitioned by file into parallel shards — each scoped to
+ *   its files' diffs with hunk windows attached (the same head start finders
+ *   get) and running under the turn-economy rules — so the serial verifier
+ *   tail becomes a wave. diffOnly or an unmatched candidate path keeps a single
+ *   full-diff verifier (no working tree to recover stripped cross-file
+ *   evidence); a shard that fails leaves its candidates unverified, disclosed.
+ *   Rejection requires a mechanism refutation (premise wrong, guard
  *   prevents it, trigger unreachable, convention-compliant, not a defect) —
  *   scope doubt ("predates this change") may only downgrade, never reject:
  *   the A/B on code-review-bench showed mechanism rejections were 10/10

@@ -32,7 +32,7 @@ import {
 } from "./diff";
 import type { DiffFile, DiffSection } from "./diff";
 import { applyVerdicts, mergeFindings, parseFindings, parseVerdicts } from "./findings";
-import type { Finding, Severity, VerifiedBundle } from "./findings";
+import type { Finding, Severity, Verdict, VerifiedBundle } from "./findings";
 import { FINDER_LENSES, finderAgent, finderTask, verifyAgent, verifyTask } from "./lenses";
 
 // ---------------------------------------------------------------------------
@@ -604,6 +604,37 @@ export function selectCandidateFiles(files: DiffFile[], candidates: Finding[]): 
   return files.filter((f) => named.has(f.path));
 }
 
+/** One parallel-verification shard: a file-local group of candidates, each
+ * carrying its index in the global candidates array so locally-numbered
+ * verdicts map back, plus the changed files whose diff the shard reviews. */
+export interface VerifyShard {
+  entries: Array<{ finding: Finding; index: number }>;
+  files: DiffFile[];
+}
+
+/** Partition merged candidates into up to maxShards file-local shards for
+ * parallel verification. Grouping by file keeps related claims (and a
+ * cross-file mechanism) in one shard and scopes each shard's diff to its
+ * files; round-robin over file groups balances the shard count. maxShards<=1
+ * or a single file group yields one shard (the single-verifier path). */
+export function partitionVerifyShards(files: DiffFile[], candidates: Finding[], maxShards: number): VerifyShard[] {
+  const byFile = new Map<string, Array<{ finding: Finding; index: number }>>();
+  candidates.forEach((finding, index) => {
+    const list = byFile.get(finding.file) ?? [];
+    list.push({ finding, index });
+    byFile.set(finding.file, list);
+  });
+  const groups = [...byFile.entries()];
+  const k = Math.max(1, Math.min(maxShards, groups.length));
+  const shards: VerifyShard[] = Array.from({ length: k }, () => ({ entries: [], files: [] }));
+  groups.forEach(([file, entries], i) => {
+    const shard = shards[i % k];
+    shard.entries.push(...entries);
+    shard.files.push(...files.filter((f) => f.path === file));
+  });
+  return shards;
+}
+
 /** Guarded-read + budgeted attachment assembly, shared by finder and verifier.
  * Reads each file's current contents (anchored, symlink-refusing), slices
  * hunk-centered windows (whole file when small), and selects whole attachments
@@ -1108,49 +1139,61 @@ export async function runReview(opts: {
   if (candidates.length > 0 && config.verify) {
     deps.notify(`Verifying ${candidates.length} candidate finding(s)…`, "info");
     const vAgent = verifyAgent({ diffOnly: config.diffOnly });
-    // Scope the verifier's diff to the files its candidates name and attach
-    // their hunk windows — the same head start finders get. The old whole-diff-
-    // no-attachments task made the verifier re-read every region from scratch
-    // and let fitTask truncate the very region a candidate references on large
-    // reviews. Scoping frees the byte headroom the attachments then use.
-    // diffOnly keeps the FULL diff: with no working tree the verifier has no
-    // tools to recover a cross-file mechanism the scoping would strip, and its
-    // retrace rule demands evidence in the diff it has seen — narrowing there
-    // could force a mechanism-less reject/confirm (the eval runs diffOnly).
-    const relevantFiles = config.diffOnly ? files : selectCandidateFiles(files, candidates);
-    const vDiff = relevantFiles.map((f) => f.text).join("\n");
-    const vSkeleton = verifyTask({ diffText: "", guidelines, checkOutput, priorFindings, candidates });
-    const vHeadroom = TASK_MAX_BYTES - Buffer.byteLength(vSkeleton, "utf8") - Buffer.byteLength(vDiff, "utf8") - 2_048;
-    const vAttachments = await assembleAttachments({
-      files: relevantFiles,
-      repoRoot,
-      attachChars: config.attachChars,
-      headroom: vHeadroom,
-      readFile: deps.readFile,
-      measure: (section) =>
-        Buffer.byteLength(
-          verifyTask({ diffText: vDiff, guidelines, checkOutput, priorFindings, candidates, attachments: section }),
-          "utf8",
-        ),
-    });
-    const { task: vTask } = fitTask(
-      (diff) =>
-        verifyTask({
-          diffText: diff,
-          guidelines,
-          checkOutput,
-          priorFindings,
-          candidates,
-          attachments: vAttachments || undefined,
-        }),
-      vDiff,
-    );
-    try {
-      const vPlan = childModelPlan(config.verifyModel ?? config.model ?? vAgent.model, deps.sessionModel);
-      const run = await withStallRetry({ label: "verifier", notify: deps.notify, signal }, () =>
+    const vPlan = childModelPlan(config.verifyModel ?? config.model ?? vAgent.model, deps.sessionModel);
+
+    // Build one verifier task: a scoped diff of the given files plus their
+    // hunk-window attachments (the same head start finders get). Scoping keeps
+    // the task dense and under the byte cap so fitTask stops truncating the
+    // region a candidate references on large reviews; the attachments use only
+    // the headroom scoping frees, so the diff never shrinks to make room.
+    const buildVerifyTask = async (shardCandidates: Finding[], shardFiles: DiffFile[]): Promise<string> => {
+      const vDiff = shardFiles.map((f) => f.text).join("\n");
+      const vSkeleton = verifyTask({
+        diffText: "",
+        guidelines,
+        checkOutput,
+        priorFindings,
+        candidates: shardCandidates,
+      });
+      const vHeadroom =
+        TASK_MAX_BYTES - Buffer.byteLength(vSkeleton, "utf8") - Buffer.byteLength(vDiff, "utf8") - 2_048;
+      const vAttachments = await assembleAttachments({
+        files: shardFiles,
+        repoRoot,
+        attachChars: config.attachChars,
+        headroom: vHeadroom,
+        readFile: deps.readFile,
+        measure: (section) =>
+          Buffer.byteLength(
+            verifyTask({
+              diffText: vDiff,
+              guidelines,
+              checkOutput,
+              priorFindings,
+              candidates: shardCandidates,
+              attachments: section,
+            }),
+            "utf8",
+          ),
+      });
+      return fitTask(
+        (diff) =>
+          verifyTask({
+            diffText: diff,
+            guidelines,
+            checkOutput,
+            priorFindings,
+            candidates: shardCandidates,
+            attachments: vAttachments || undefined,
+          }),
+        vDiff,
+      ).task;
+    };
+    const runVerifier = (task: string, label: string) =>
+      withStallRetry({ label, notify: deps.notify, signal }, () =>
         runChild(
           vAgent,
-          vTask,
+          task,
           vPlan.model,
           {
             timeoutMs: config.timeoutMs,
@@ -1162,16 +1205,91 @@ export async function runReview(opts: {
           deps.spawnFn,
         ),
       );
-      if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
-      const verdicts = parseVerdicts(run.text);
-      bundle = applyVerdicts(candidates, verdicts);
-      usageParts.push(run.usage);
-    } catch (err) {
-      const e = err as Error & { usage?: ChildUsage };
+
+    // Parallel verification shards candidates by file: related claims (and a
+    // cross-file mechanism) stay in one shard, each shard's diff is scoped to
+    // its files, and the shards run concurrently — the serial verifier tail
+    // becomes a wave. A single full-diff verifier is kept when there is no
+    // working tree to recover stripped cross-file evidence (diffOnly — the
+    // eval's world) or any candidate path is unmatched (selectCandidateFiles
+    // falls back to the full diff), and trivially when one shard suffices.
+    const allMatch = candidates.every((c) => files.some((f) => f.path === c.file));
+    const distinctFiles = new Set(candidates.map((c) => c.file)).size;
+    const shardCount = config.diffOnly || !allMatch ? 1 : Math.min(config.concurrency, distinctFiles);
+
+    if (shardCount <= 1) {
+      const relevantFiles = config.diffOnly ? files : selectCandidateFiles(files, candidates);
+      try {
+        const vTask = await buildVerifyTask(candidates, relevantFiles);
+        const run = await runVerifier(vTask, "verifier");
+        if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
+        bundle = applyVerdicts(candidates, parseVerdicts(run.text));
+        usageParts.push(run.usage);
+      } catch (err) {
+        const e = err as Error & { usage?: ChildUsage };
+        if (signal?.aborted) throw new Error("review aborted");
+        errors.push(`verification failed: ${e.message}`);
+        if (e.usage) usageParts.push(e.usage);
+        bundle = { findings: candidates, rejected: [], unverified: true };
+      }
+    } else {
+      const shards = partitionVerifyShards(files, candidates, shardCount);
+      const results = await runWithLimit(
+        shards.map((shard, i) => async () => {
+          // Mirror the finder wave: a queued shard short-circuits on cancel
+          // instead of doing its bounded reads and spawn/kill churn.
+          if (signal?.aborted) throw new Error("review aborted");
+          const task = await buildVerifyTask(
+            shard.entries.map((e) => e.finding),
+            shard.files,
+          );
+          const run = await runVerifier(task, `verifier ${i + 1}/${shards.length}`);
+          if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
+          return { verdicts: parseVerdicts(run.text), usage: run.usage };
+        }),
+        Math.min(config.concurrency, shards.length) || 1,
+      );
       if (signal?.aborted) throw new Error("review aborted");
-      errors.push(`verification failed: ${e.message}`);
-      if (e.usage) usageParts.push(e.usage);
-      bundle = { findings: candidates, rejected: [], unverified: true };
+      // Map each shard's locally-numbered verdicts back to global candidate ids
+      // and merge. A shard that dies or returns unparseable verdicts fails open:
+      // its candidates stay, disclosed as unverified rather than silently
+      // dropped or trusted. Only a total wipeout banners the whole bundle.
+      const merged: Verdict[] = [];
+      let usable = false;
+      let failedShards = 0;
+      let unverifiedCount = 0;
+      results.forEach((r, i) => {
+        const shard = shards[i];
+        const where = shard.files.map((f) => f.path).join(", ");
+        if (r.status === "rejected") {
+          failedShards++;
+          unverifiedCount += shard.entries.length;
+          const e = r.reason as Error & { usage?: ChildUsage };
+          errors.push(`verifier shard ${i + 1} (${where}) failed: ${e.message}`);
+          if (e.usage) usageParts.push(e.usage);
+          return;
+        }
+        usageParts.push(r.value.usage);
+        if (r.value.verdicts === null) {
+          failedShards++;
+          unverifiedCount += shard.entries.length;
+          errors.push(`verifier shard ${i + 1} (${where}): unparseable verdicts`);
+          return;
+        }
+        usable = true;
+        for (const v of r.value.verdicts) {
+          if (v.id >= 1 && v.id <= shard.entries.length) merged.push({ ...v, id: shard.entries[v.id - 1].index + 1 });
+        }
+      });
+      if (!usable) {
+        bundle = { findings: candidates, rejected: [], unverified: true };
+      } else {
+        bundle = applyVerdicts(candidates, merged);
+        if (failedShards > 0)
+          errors.push(
+            `verification incomplete: ${unverifiedCount} candidate(s) left unverified (${failedShards} verifier shard(s) failed)`,
+          );
+      }
     }
   }
 

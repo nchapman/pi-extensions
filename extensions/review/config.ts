@@ -30,8 +30,10 @@ export interface ReviewConfig {
   chunkChars: number;
   /** Cap on total finder children per review. */
   maxChildren: number;
-  /** Finder children in flight at once — the wave width. Default matches
-   * maxChildren so two-chunk reviews run as one wave. */
+  /** Children in flight at once — the finder wave width, and the cap on
+   * parallel verifier shards (Stage 2 partitions candidates by file up to
+   * this many). Default matches maxChildren so two-chunk reviews run as one
+   * wave. */
   concurrency: number;
   /** Per-child timeout. */
   timeoutMs: number;
