@@ -51,10 +51,18 @@ export interface ReviewConfig {
   /** Cap on total finder children per review. */
   maxChildren: number;
   /** Children in flight at once — the finder wave width, and the cap on
-   * parallel verifier shards (Stage 2 partitions candidates by file up to
-   * this many). Default matches maxChildren so two-chunk reviews run as one
-   * wave. */
+   * verifier shards in flight at once (Stage 2 splits candidates by file
+   * into up to `verifyShards` pieces). Default matches maxChildren so
+   * two-chunk reviews run as one wave. */
   concurrency: number;
+  /** Verifier shards Stage 2 splits the candidates into (1–16). Default 1:
+   * a single verifier. Each shard is a whole child that pays the same fixed
+   * cost again (spawn, system prompt, guidelines, check output), and on a
+   * slot-limited local endpoint the "parallel" shards only queue behind one
+   * another — N shards ≈ N× that fixed cost for no wall-clock win. Raise it
+   * only for an endpoint with many free slots; `concurrency` still caps how
+   * many run at once. */
+  verifyShards: number;
   /** Per-child timeout. */
   timeoutMs: number;
   /** Kill a child that has waited on its LLM this long without an event —
@@ -115,6 +123,7 @@ export function parseReviewConfig(env: NodeJS.ProcessEnv): ReviewConfig {
     attachChars: clampInt(env.PI_REVIEW_ATTACH_CHARS, 64_000, 0, 262_144),
     maxChildren: clampInt(env.PI_REVIEW_MAX_CHILDREN, 8, 1, 32),
     concurrency: clampInt(env.PI_REVIEW_CONCURRENCY, 8, 1, 16),
+    verifyShards: clampInt(env.PI_REVIEW_VERIFY_SHARDS, 1, 1, 16),
     timeoutMs: clampInt(env.PI_REVIEW_TIMEOUT_MS, 20 * 60_000, 10_000, 6 * 60 * 60_000),
     idleTimeoutMs,
     model: env.PI_REVIEW_MODEL?.trim() || DEFAULT_REVIEW_MODEL,

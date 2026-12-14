@@ -96,6 +96,7 @@ const CONFIG = (over: Partial<ReviewConfig> = {}): ReviewConfig => ({
   attachChars: 64_000,
   maxChildren: 8,
   concurrency: 8,
+  verifyShards: 1,
   timeoutMs: 60_000,
   idleTimeoutMs: 300_000,
   model: undefined,
@@ -586,6 +587,7 @@ describe("parseReviewConfig", () => {
     expect(c.attachChars).toBe(64_000);
     expect(c.maxChildren).toBe(8);
     expect(c.concurrency).toBe(8);
+    expect(c.verifyShards).toBe(1); // one verifier: sharding is opt-in
     expect(c.model).toBe("yeti/qwen4-35b-a3b:off");
     expect(c.checkCmd).toBe("");
     expect(c.persist).toBe(true);
@@ -614,6 +616,10 @@ describe("parseReviewConfig", () => {
     expect(c.maxChildren).toBe(32); // clamped to max
     expect(c.concurrency).toBe(16); // clamped to max
     expect(parseReviewConfig({ PI_REVIEW_CONCURRENCY: "1" }).concurrency).toBe(1);
+    expect(parseReviewConfig({ PI_REVIEW_VERIFY_SHARDS: "4" }).verifyShards).toBe(4);
+    expect(parseReviewConfig({ PI_REVIEW_VERIFY_SHARDS: "99" }).verifyShards).toBe(16); // clamped to max
+    expect(parseReviewConfig({ PI_REVIEW_VERIFY_SHARDS: "0" }).verifyShards).toBe(1); // clamped to min: never zero shards
+    expect(parseReviewConfig({ PI_REVIEW_VERIFY_SHARDS: "banana" }).verifyShards).toBe(1);
     expect(c.timeoutMs).toBe(10_000); // clamped to min
     expect(c.idleTimeoutMs).toBe(10_000); // clamped to min
     expect(c.model).toBe("ollama/qwen3");
@@ -3310,6 +3316,66 @@ describe("runReview", () => {
     expect(seen[0]).toContain("b/src/b.ts");
   });
 
+  it("runs a single verifier by default even when candidates span many files", async () => {
+    const diff = ["a", "b", "c"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          "index 111..222 100644",
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic")) {
+        return (
+          "```json\n" +
+          JSON.stringify([
+            { file: "src/a.ts", line: 2, severity: "critical", title: "A bug", detail: "D" },
+            { file: "src/b.ts", line: 2, severity: "important", title: "B bug", detail: "D" },
+            { file: "src/c.ts", line: 2, severity: "important", title: "C bug", detail: "D" },
+          ]) +
+          "\n```"
+        );
+      }
+      if (task.startsWith("# Verify")) {
+        // One verifier sees every candidate file's scoped diff and verdicts
+        // the whole list under its global ids.
+        return (
+          "```json\n" +
+          JSON.stringify([
+            { id: 1, verdict: "confirmed", reason: "traced a" },
+            { id: 2, verdict: "rejected", reason: "guard prevents b" },
+            { id: 3, verdict: "confirmed", reason: "traced c" },
+          ]) +
+          "\n```"
+        );
+      }
+      return "[]";
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    const verifyTasks = spawn.tasks.filter((t) => t.startsWith("# Verify"));
+    expect(verifyTasks).toHaveLength(1);
+    for (const n of ["a", "b", "c"]) expect(verifyTasks[0]).toContain(`b/src/${n}.ts`);
+    expect(result.findings.map((f) => f.title)).toEqual(["A bug", "C bug"]);
+    expect(result.findingCount).toBe(2);
+    expect(result.report).toContain("guard prevents b");
+  });
+
   it("verifies candidates in parallel file shards and maps verdicts back to global ids", async () => {
     const diff = ["a", "b", "c"]
       .map((n) =>
@@ -3353,7 +3419,7 @@ describe("runReview", () => {
     ]);
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG(),
+      config: CONFIG({ verifyShards: 3 }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn }) as never,
     });
@@ -3406,7 +3472,7 @@ describe("runReview", () => {
     ]);
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG({ concurrency: 2 }),
+      config: CONFIG({ verifyShards: 2 }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn }) as never,
     });
@@ -3455,7 +3521,7 @@ describe("runReview", () => {
     ]);
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG(),
+      config: CONFIG({ verifyShards: 2 }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn }) as never,
     });
@@ -3507,7 +3573,7 @@ describe("runReview", () => {
     ]);
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG(),
+      config: CONFIG({ verifyShards: 2 }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn }) as never,
     });
@@ -3552,7 +3618,7 @@ describe("runReview", () => {
     ]);
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG(),
+      config: CONFIG({ verifyShards: 2 }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn }) as never,
     });

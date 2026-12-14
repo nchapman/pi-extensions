@@ -1232,16 +1232,18 @@ export async function runReview(opts: {
         ),
       );
 
-    // Parallel verification shards candidates by file: related claims (and a
+    // Verification may shard candidates by file: related claims (and a
     // cross-file mechanism) stay in one shard, each shard's diff is scoped to
-    // its files, and the shards run concurrently — the serial verifier tail
-    // becomes a wave. A single full-diff verifier is kept when there is no
-    // working tree to recover stripped cross-file evidence (diffOnly — the
-    // eval's world) or any candidate path is unmatched (selectCandidateFiles
-    // falls back to the full diff), and trivially when one shard suffices.
+    // its files, and the shards run concurrently (capped by concurrency). A
+    // single verifier is kept when there is no working tree to recover
+    // stripped cross-file evidence (diffOnly — the eval's world) or any
+    // candidate path is unmatched (selectCandidateFiles falls back to the
+    // full diff) — and it is the default, because verifyShards is 1: every
+    // shard repeats the fixed child cost and parallel requests only queue on
+    // a slot-limited local endpoint, so sharding bought nothing there.
     const allMatch = candidates.every((c) => files.some((f) => f.path === c.file));
     const distinctFiles = new Set(candidates.map((c) => c.file)).size;
-    const shardCount = config.diffOnly || !allMatch ? 1 : Math.min(config.concurrency, distinctFiles);
+    const shardCount = config.diffOnly || !allMatch ? 1 : Math.min(config.verifyShards, distinctFiles);
 
     if (shardCount <= 1) {
       const relevantFiles = config.diffOnly ? files : selectCandidateFiles(files, candidates);

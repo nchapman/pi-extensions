@@ -26,12 +26,14 @@
  *   (correctness first) and the report discloses the coverage.
  * - Stage 2 (verify): adversarial subagents re-trace the merged candidates
  *   against the diff and repo; only evidence-backed findings survive.
- *   Candidates are partitioned by file into parallel shards — each scoped to
- *   its files' diffs with hunk windows attached (the same head start finders
- *   get) and running under the turn-economy rules — so the serial verifier
- *   tail becomes a wave. diffOnly or an unmatched candidate path keeps a single
- *   full-diff verifier (no working tree to recover stripped cross-file
- *   evidence); a shard that fails leaves its candidates unverified, disclosed.
+ *   Candidates are partitioned by file into shards (PI_REVIEW_VERIFY_SHARDS,
+ *   default 1 — a single verifier, since each shard repeats the fixed child
+ *   cost and parallel requests only queue on a slot-limited local endpoint) —
+ *   each scoped to its files' diffs with hunk windows attached (the same head
+ *   start finders get) and running under the turn-economy rules. diffOnly or
+ *   an unmatched candidate path keeps a single full-diff verifier (no working
+ *   tree to recover stripped cross-file evidence); a shard that fails leaves
+ *   its candidates unverified, disclosed.
  *   Rejection requires a mechanism refutation (premise wrong, guard
  *   prevents it, trigger unreachable, convention-compliant, not a defect) —
  *   scope doubt ("predates this change") may only downgrade, never reject:
