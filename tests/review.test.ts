@@ -611,7 +611,7 @@ describe("parseReviewConfig", () => {
     expect(c.maxChildren).toBe(8);
     expect(c.concurrency).toBe(8);
     expect(c.verifyShards).toBe(1); // one verifier: sharding is opt-in
-    expect(c.model).toBe("yeti/qwen4-35b-a3b:off");
+    expect(c.model).toBe("yeti/qwen4-35b-a3b"); // template-default thinking: `:off` never converges
     expect(c.checkCmd).toBe("");
     expect(c.persist).toBe(true);
     expect(c.idleTimeoutMs).toBe(5 * 60_000);
