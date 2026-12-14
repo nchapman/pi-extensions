@@ -56,6 +56,7 @@ import {
   type AgentDef,
   type ChildLike,
   type ChildRun,
+  type ChildStats,
   type ChildUsage,
   type SpawnFn,
 } from "../extensions/subagents";
@@ -827,6 +828,9 @@ describe("runChild", () => {
         cost: { input: 0.2, output: 0.04, cacheRead: 0, cacheWrite: 0, total: 0.24 },
       }),
     );
+    // Stats ride the result: the model asked for (none → pi default), the
+    // loop's shape (one turn per assistant message), no retry.
+    expect(r.stats).toMatchObject({ model: "pi default", attempts: 1, turns: 2, toolCalls: 0 });
   });
 
   it("ignores malformed usage payloads", async () => {
@@ -911,17 +915,32 @@ describe("runChild", () => {
 
   it("kills a child past its tool-call budget with a cap error that is not a stall", async () => {
     const child = fakeChild();
-    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, maxToolCalls: 2 }, () => child);
+    const promise = runChild(
+      AGENT,
+      "task",
+      "yeti/qwen4-35b-a3b",
+      { timeoutMs: 5000, maxToolCalls: 2, thinking: "low" },
+      () => child,
+    );
     for (const id of ["a", "b"]) {
       child.stdoutEmit(`${toolStartLine(id)}\n`);
       child.stdoutEmit(`${toolEndLine(id)}\n`);
     }
     child.stdoutEmit(`${toolStartLine("c")}\n`); // the third call: one over the cap
     const err = (await promise.catch((e: unknown) => e)) as Error;
-    expect(err.message).toMatch(/exceeded its tool-call budget \(cap 2, made 3, model /);
+    expect(err.message).toMatch(/exceeded its tool-call budget \(cap 2, made 3, model yeti\/qwen4-35b-a3b\)/);
     expect(isToolCapError(err)).toBe(true);
     expect(isStalledError(err)).toBe(false);
     expect(child.killed).toBe(true);
+    // The rejection is as accountable as a result: the row can say what ran
+    // (model, thinking) and how far it got (3 calls, one over the cap).
+    expect((err as Error & { stats: ChildStats }).stats).toMatchObject({
+      model: "yeti/qwen4-35b-a3b",
+      thinking: "low",
+      attempts: 1,
+      toolCalls: 3,
+      turns: 0,
+    });
   });
 
   it("lets a child finish when its tool calls stay within the budget", async () => {
@@ -933,8 +952,10 @@ describe("runChild", () => {
     }
     child.stdoutEmit(`${jsonLine("done")}\n`);
     child.close(0);
-    expect((await promise).text).toBe("done");
+    const r = await promise;
+    expect(r.text).toBe("done");
     expect(child.killed).toBe(false);
+    expect(r.stats.toolCalls).toBe(2);
   });
 
   it("tool-call budget: 0 disables the cap", async () => {

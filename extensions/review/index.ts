@@ -49,7 +49,10 @@
  * Design cuts:
  * - Exposed as both the `/review` command and the `review` tool: human users get
  *   progress chatter and full reports in chat, while agents self-reviewing before
- *   commit get compact summaries in context with full reports written to `.pi/review/`.
+ *   commit get compact summaries in context with full reports written to `.pi/review/`
+ *   (plus a `<callId>.stats.json` sidecar: resolved config and one record per
+ *   child — model, tool calls, turns, time, tokens with the reasoning split —
+ *   so a slow run can be compared with a fast one without archaeology).
  *   Both outputs ask for triage, not fix-everything: suggestions are nonblocking,
  *   and a follow-up is for substantive fixes, not a loop until zero findings.
  * - Two assurance modes, thorough by default: `mode` (tool param, `--mode`/`--fast`
@@ -121,7 +124,15 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { defaultSpawn } from "../subagents";
 import { parseReviewArgs, parseReviewConfig, foreignCheckAllowed, resolveInvocation, resolveReviewCwd } from "./config";
 import type { ReviewConfig, ReviewMode } from "./config";
-import { defaultGit, dirsOrMissing, reviewDeps, runReview, summarizeForTool, trackedSpawn } from "./run";
+import {
+  buildStatsFile,
+  defaultGit,
+  dirsOrMissing,
+  reviewDeps,
+  runReview,
+  summarizeForTool,
+  trackedSpawn,
+} from "./run";
 import type { ReviewDeps } from "./run";
 
 export * from "./config";
@@ -377,6 +388,7 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
         // the boundary so a future id scheme can't traverse out of .pi/review.
         const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "_") || "call";
         const reportPath = path.join(reportDir, `${safeId}.md`);
+        const statsPath = path.join(reportDir, `${safeId}.stats.json`);
         try {
           await mkdir(reportDir, { recursive: true });
           await full.writeFile(reportPath, result.report);
@@ -397,8 +409,17 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
             details: { findingCount: result.findingCount },
           };
         }
+        // The sidecar is secondary: a failed write is worth one line in the
+        // summary, never the loss of a finished review's report path.
+        let statsNote = "";
+        try {
+          await full.writeFile(statsPath, `${JSON.stringify(buildStatsFile(result, config, safeId), null, 2)}\n`);
+        } catch (err) {
+          const why = err instanceof Error ? err.message : String(err);
+          statsNote = `\nnote: the stats sidecar could not be written to ${statsPath} (${why}).`;
+        }
         return {
-          content: [{ type: "text" as const, text: summarizeForTool(result, reportPath) }],
+          content: [{ type: "text" as const, text: `${summarizeForTool(result, reportPath)}${statsNote}` }],
           details: { findingCount: result.findingCount },
         };
       } catch (err) {

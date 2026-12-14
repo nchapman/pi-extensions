@@ -53,8 +53,12 @@ import {
   MANY_ENTRIES,
   withStallRetry,
   FINDER_LENSES,
+  buildStatsFile,
+  failureKind,
+  formatTokens,
+  renderChildRuns,
 } from "../extensions/review";
-import type { ChildLike, ChildRun, ChildUsage, SpawnFn } from "../extensions/subagents";
+import type { ChildLike, ChildRun, ChildStats, ChildUsage, SpawnFn } from "../extensions/subagents";
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -596,6 +600,10 @@ describe("parseReviewConfig", () => {
       coverage: { errors: [], uncoveredFiles: [], lensCoverage: {}, lensGaps: [] },
       findingCount: 2,
       mode: "thorough" as const,
+      childRuns: [],
+      startedAt: 0,
+      durationMs: 0,
+      target: "uncommitted changes",
       notes: [],
     };
     const text = summarizeForTool(full, "/repo/.pi/review-report.md");
@@ -1636,6 +1644,97 @@ describe("prompts", () => {
   });
 });
 
+describe("child run stats", () => {
+  const STATS: ChildStats = { model: "yeti/qwen4-35b-a3b", attempts: 1, durationMs: 205_000, turns: 14, toolCalls: 36 };
+  const USAGE: ChildUsage = {
+    input: 1_200_000,
+    output: 8_100,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 1_208_100,
+    reasoning: 8_100,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+
+  it("classifies a failed child's message for its table row", () => {
+    expect(
+      failureKind(
+        'Subagent "review-correctness" exceeded its tool-call budget (cap 50, made 53, model x) without finishing — likely exploring without converging',
+      ),
+    ).toBe("tool-call cap");
+    expect(failureKind('Subagent "x" stalled: no output for 300s (request likely dead)')).toBe("stalled");
+    expect(failureKind('Subagent "x" timed out after 1200s')).toBe("timeout");
+    expect(failureKind('Subagent "x" exited with code 1: boom')).toBe("exit 1");
+    expect(failureKind("verifier backgrounded unexpectedly")).toBe("verifier backgrounded unexpectedly");
+    expect(failureKind("x".repeat(80))).toBe(`${"x".repeat(57)}…`);
+  });
+
+  it("formats token counts for the table", () => {
+    expect(formatTokens(1_234_567)).toBe("1.2M");
+    expect(formatTokens(123_456)).toBe("123k");
+    expect(formatTokens(999)).toBe("999");
+  });
+
+  it("renders one table row per child, with the reasoning split and the retry count", () => {
+    const table = renderChildRuns([
+      { role: "finder", label: "correctness/0", status: "ok", ...STATS, usage: USAGE },
+      {
+        role: "verifier",
+        label: "verifier",
+        status: "error",
+        ...STATS,
+        attempts: 2,
+        model: "yeti/qwen4-35b-a3b:off",
+        error: 'Subagent "review-verifier" exceeded its tool-call budget (cap 25, made 26, model y) without finishing',
+      },
+    ]).join("\n");
+    expect(table).toContain("## Child runs");
+    expect(table).toContain("| finder correctness/0 | yeti/qwen4-35b-a3b | 36 | 14 | 205s | 1.2M | 8k | ok |");
+    // no usage reported → dashes, never a misleading 0
+    expect(table).toContain(
+      "| verifier verifier | yeti/qwen4-35b-a3b:off | 36 | 14 | 205s | — | — | tool-call cap (×2) |",
+    );
+    expect(renderChildRuns([])).toEqual([]);
+  });
+
+  it("builds the sidecar from a result: resolved config, coverage, one record per child", () => {
+    const result = {
+      report: "# Code review",
+      findings: [],
+      coverage: {
+        errors: ["finder robustness/0: died"],
+        uncoveredFiles: [],
+        lensCoverage: { 0: ["correctness"] },
+        lensGaps: ["robustness/0"],
+      },
+      usage: USAGE,
+      findingCount: 0,
+      mode: "thorough" as const,
+      childRuns: [{ role: "finder" as const, label: "correctness/0", status: "ok" as const, ...STATS, usage: USAGE }],
+      startedAt: Date.UTC(2025, 11, 20, 20, 18, 36),
+      durationMs: 1_200_000,
+      target: "uncommitted changes",
+      notes: ["finder robustness/0: died"],
+    };
+    const config = CONFIG({ maxToolCalls: 50 });
+    const file = buildStatsFile(result, config, "call-1");
+    expect(file).toMatchObject({
+      callId: "call-1",
+      startedAt: "2025-12-20T20:18:36.000Z",
+      durationMs: 1_200_000,
+      target: "uncommitted changes",
+      mode: "thorough",
+      config,
+      findings: 0,
+      coverage: result.coverage,
+      notes: ["finder robustness/0: died"],
+      usage: USAGE,
+      children: result.childRuns,
+    });
+    expect(JSON.parse(JSON.stringify(file))).toEqual(file); // every field survives the wire
+  });
+});
+
 describe("renderReport", () => {
   const base = {
     targetLabel: "uncommitted changes",
@@ -1793,7 +1892,11 @@ describe("trackedSpawn", () => {
 });
 
 describe("withStallRetry", () => {
-  const RUN = (text: string, usage?: ChildUsage): ChildRun => ({ text, ...(usage ? { usage } : {}) });
+  const RUN = (text: string, usage?: ChildUsage): ChildRun => ({
+    text,
+    stats: { model: "fake", attempts: 1, durationMs: 0, turns: 0, toolCalls: 0 },
+    ...(usage ? { usage } : {}),
+  });
   const USAGE_A: ChildUsage = {
     input: 100,
     output: 5,
@@ -1827,13 +1930,15 @@ describe("withStallRetry", () => {
     expect(calls).toBe(2);
     expect(result.text).toBe("done");
     expect(result.usage?.totalTokens).toBe(USAGE_A.totalTokens + USAGE_B.totalTokens);
+    // the counters are the last attempt's; the row says it retried
+    expect(result.stats.attempts).toBe(2);
     expect(notes).toHaveLength(1);
     expect(notes[0][0]).toContain("finder correctness/0 stalled");
     expect(notes[0][1]).toBe("warning");
   });
 
   it("gives up after the second stall with both attempts' usage on the error", async () => {
-    const error = stallError(USAGE_B);
+    const error = Object.assign(stallError(USAGE_B), { stats: RUN("x").stats });
     let calls = 0;
     const outcomes: Array<Promise<ChildRun>> = [Promise.reject(stallError(USAGE_A)), Promise.reject(error)];
     await expect(withStallRetry({ label: "v", notify: () => {} }, () => outcomes[calls++]!)).rejects.toBe(error);
@@ -1842,6 +1947,7 @@ describe("withStallRetry", () => {
     expect((error as Error & { usage?: ChildUsage }).usage?.totalTokens).toBe(
       USAGE_A.totalTokens + USAGE_B.totalTokens,
     );
+    expect((error as Error & { stats?: ChildStats }).stats?.attempts).toBe(2);
   });
 
   it("does not retry failures that are not stalls", async () => {
@@ -3042,6 +3148,18 @@ describe("runReview", () => {
     expect(result.coverage.lensGaps).toEqual(["correctness/0"]);
     expect(summarizeForTool(result)).toContain("lens not covered: correctness/0");
     expect(notes.some((n) => n.includes("stalled"))).toBe(false);
+    // Per-child stats: the capped finder is a row like any other, carrying the
+    // count that tripped the cap. The report tabulates; the summary stays lean.
+    expect(result.childRuns).toHaveLength(4);
+    const capped = result.childRuns.find((c) => c.label === "correctness/0")!;
+    expect(capped).toMatchObject({ role: "finder", status: "error", toolCalls: 4, attempts: 1 });
+    expect(capped.error).toContain("tool-call budget (cap 3, made 4");
+    expect(result.childRuns.filter((c) => c.status === "ok")).toHaveLength(3);
+    expect(result.report).toContain("## Child runs");
+    expect(result.report).toMatch(
+      /\| finder correctness\/0 \| [^|]+ \| 4 \| \d+ \| \d+s \| — \| — \| tool-call cap \|/,
+    );
+    expect(summarizeForTool(result)).not.toContain("Child runs");
   });
 
   it("detects a stalled finder early, retries it, and keeps full coverage", async () => {

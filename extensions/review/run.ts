@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   defaultSpawn,
   type ChildRun,
+  type ChildStats,
   type ChildUsage,
   isStalledError,
   childModelPlan,
@@ -145,6 +146,100 @@ export function defaultShell(cwd: string): (command: string) => Promise<string |
 }
 
 /** Final outcome of a complete code review run, including formatted report, structured findings, and metadata. */
+/** One review child as it actually ran — the report's per-child row and the
+ *  stats sidecar. `usage.reasoning` is the thinking signal: a model that can
+ *  think reporting zero reasoning tokens ran with thinking off, the
+ *  configuration behind the Dec 13 slowdown (every run pinned at the timeout,
+ *  55M–559M tokens) and visible in no artifact at the time. */
+export interface ChildRunStat {
+  role: "finder" | "verifier";
+  /** `lens/chunk` for finders (`correctness/0`); `verifier` or `verifier i/n`. */
+  label: string;
+  status: "ok" | "error";
+  /** Failure message, whole — the sidecar keeps it, the table shows its kind. */
+  error?: string;
+  usage?: ChildUsage;
+  model: string;
+  thinking?: string;
+  attempts: number;
+  durationMs: number;
+  turns: number;
+  toolCalls: number;
+}
+
+/** Counters for a child whose stats never arrived (a non-child error on the
+ *  verifier path, a review aborted mid-spawn): the requested model and zeros,
+ *  so the row still says what was asked for. */
+const noStats = (model: string | undefined): ChildStats => ({
+  model: model ?? "pi default",
+  attempts: 1,
+  durationMs: 0,
+  turns: 0,
+  toolCalls: 0,
+});
+
+function statFromRun(role: ChildRunStat["role"], label: string, run: ChildRun): ChildRunStat {
+  return { role, label, status: "ok", ...run.stats, usage: run.usage };
+}
+
+function statFromError(
+  role: ChildRunStat["role"],
+  label: string,
+  err: unknown,
+  requestedModel: string | undefined,
+): ChildRunStat {
+  const e = err as { stats?: ChildStats; usage?: ChildUsage };
+  return {
+    role,
+    label,
+    status: "error",
+    ...noStats(requestedModel),
+    ...e.stats,
+    usage: e.usage,
+    error: err instanceof Error ? err.message : String(err),
+  };
+}
+
+/** Short reason for a failed child's row. */
+export function failureKind(message: string): string {
+  if (/tool-call budget/.test(message)) return "tool-call cap";
+  if (/stalled/.test(message)) return "stalled";
+  if (/timed out/.test(message)) return "timeout";
+  const exit = /exited with code (-?\d+)/.exec(message);
+  if (exit) return `exit ${exit[1]}`;
+  if (/Failed to spawn/.test(message)) return "spawn failed";
+  return message.length > 60 ? `${message.slice(0, 57)}…` : message;
+}
+
+/** 1234567 → "1.2M", 123456 → "123k", 999 → "999". */
+export function formatTokens(n: number): string {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
+  return String(n);
+}
+
+/** The report's per-child table. On disk only — the agent-facing summary
+ *  stays compact — so a row per child costs the reader, not the parent's
+ *  context. Reasoning tokens get a column because zero is the signal that the
+ *  model was not thinking. */
+export function renderChildRuns(runs: ChildRunStat[]): string[] {
+  if (runs.length === 0) return [];
+  const rows = runs.map((r) => {
+    const tokens = r.usage ? formatTokens(r.usage.totalTokens) : "—";
+    const reasoning = r.usage?.reasoning !== undefined ? formatTokens(r.usage.reasoning) : "—";
+    const outcome = r.status === "ok" ? "ok" : failureKind(r.error ?? "");
+    const retried = r.attempts > 1 ? ` (×${r.attempts})` : "";
+    return `| ${r.role} ${r.label} | ${r.model} | ${r.toolCalls} | ${r.turns} | ${Math.round(r.durationMs / 1000)}s | ${tokens} | ${reasoning} | ${outcome}${retried} |`;
+  });
+  return [
+    "## Child runs",
+    "",
+    "| child | model | calls | turns | time | tokens | reasoning | outcome |",
+    "|---|---|---|---|---|---|---|---|",
+    ...rows,
+  ];
+}
+
 export interface ReviewResult {
   report: string;
   /** Every pipeline note (wiring disclosures plus finder/verifier errors),
@@ -162,6 +257,13 @@ export interface ReviewResult {
   findingCount: number;
   /** Assurance level the review ran at (thorough or fast) — for disclosure. */
   mode: ReviewMode;
+  /** One record per child that ran — finder or verifier, finished or not. */
+  childRuns: ChildRunStat[];
+  /** Run start (epoch ms) and wall time: the sidecar's axes for comparing runs. */
+  startedAt: number;
+  durationMs: number;
+  /** The label the report title uses. */
+  target: string;
 }
 
 /** Pre-assembled review input — the eval harness drives the exact production
@@ -508,6 +610,7 @@ export function renderReport(opts: {
   usage?: ChildUsage;
   durationMs: number;
   priorNote: string;
+  childRuns?: ChildRunStat[];
 }): string {
   const { bundle } = opts;
   const lines: string[] = [];
@@ -575,6 +678,8 @@ export function renderReport(opts: {
   const usageNote = opts.usage
     ? `, ${(opts.usage.totalTokens / 1000).toFixed(1)}k tokens ($${opts.usage.cost.total.toFixed(3)})`
     : "";
+  const childTable = renderChildRuns(opts.childRuns ?? []);
+  if (childTable.length > 0) lines.push("", ...childTable);
   lines.push("", `_Reviewed ${opts.reviewedFiles.length} file(s) in ${secs}s${usageNote}._`);
   if (bundle.findings.length > 0) lines.push("", TRIAGE_GUIDANCE);
   return lines.join("\n");
@@ -775,7 +880,8 @@ export async function withStallRetry(
     try {
       const result = await run();
       const usage = sumUsages([carried, result.usage]);
-      return carried ? { ...result, usage } : result;
+      // A retried child's counters are its last attempt's; the row says so.
+      return carried ? { ...result, usage, stats: { ...result.stats, attempts: 2 } } : result;
     } catch (err) {
       // A cancelled review must not spawn retries; other errors are not stalls.
       if (attempt >= 2 || !isStalledError(err) || opts.signal?.aborted) {
@@ -783,6 +889,8 @@ export async function withStallRetry(
         // terminal error so callers crediting r.reason.usage see every child.
         const merged = sumUsages([carried, (err as { usage?: ChildUsage }).usage]);
         if (carried && merged) Object.assign(err as object, { usage: merged });
+        const stats = (err as { stats?: ChildStats }).stats;
+        if (carried && stats) Object.assign(err as object, { stats: { ...stats, attempts: 2 } });
         throw err;
       }
       carried = sumUsages([carried, (err as { usage?: ChildUsage }).usage]);
@@ -953,6 +1061,10 @@ export async function runReview(opts: {
       coverage: { errors: [], uncoveredFiles: [], lensCoverage: {}, lensGaps: [] },
       findingCount: 0,
       mode: config.mode,
+      childRuns: [],
+      startedAt,
+      durationMs: now() - startedAt,
+      target: label,
       notes: [...pipelineNotes],
     };
   }
@@ -976,6 +1088,10 @@ export async function runReview(opts: {
       coverage: { errors: [], uncoveredFiles: [], lensCoverage: {}, lensGaps: [] },
       findingCount: 0,
       mode: config.mode,
+      childRuns: [],
+      startedAt,
+      durationMs: now() - startedAt,
+      target: label,
       notes: [...pipelineNotes],
     };
   }
@@ -1155,6 +1271,7 @@ export async function runReview(opts: {
   const usageParts: Array<ChildUsage | undefined> = [];
   const findingLists: Finding[][] = [];
   const errors: string[] = [];
+  const childRuns: ChildRunStat[] = [];
   // Coverage comes from outcomes, not the plan: a crashed finder never covered
   // its chunk, whatever the plan said.
   const lensCoverage = new Map<number, string[]>();
@@ -1164,11 +1281,13 @@ export async function runReview(opts: {
       errors.push(
         `finder ${runs[i].lens}/${runs[i].chunk}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`,
       );
+      childRuns.push(statFromError("finder", `${runs[i].lens}/${runs[i].chunk}`, r.reason, config.model));
       const u = (r.reason as { usage?: ChildUsage })?.usage;
       if (u) usageParts.push(u);
     } else if (!("adopted" in r.value)) {
       findingLists.push(parseFindings(r.value.text, runs[i].lens));
       usageParts.push(r.value.usage);
+      childRuns.push(statFromRun("finder", `${runs[i].lens}/${runs[i].chunk}`, r.value));
       const covered = lensCoverage.get(runs[i].chunk) ?? [];
       covered.push(runs[i].lens);
       lensCoverage.set(runs[i].chunk, covered);
@@ -1286,10 +1405,12 @@ export async function runReview(opts: {
         bundle = applyVerdicts(candidates, parseVerdicts(run.text));
         discloseVerdictShortfall(bundle, candidates.length);
         usageParts.push(run.usage);
+        childRuns.push(statFromRun("verifier", "verifier", run));
       } catch (err) {
         const e = err as Error & { usage?: ChildUsage };
         if (signal?.aborted) throw new Error("review aborted");
         errors.push(`verification failed: ${e.message}`);
+        childRuns.push(statFromError("verifier", "verifier", e, vPlan.model));
         if (e.usage) usageParts.push(e.usage);
         bundle = { findings: candidates, rejected: [], unverified: true };
       }
@@ -1306,7 +1427,11 @@ export async function runReview(opts: {
           );
           const run = await runVerifier(task, `verifier ${i + 1}/${shards.length}`, shard.entries.length);
           if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
-          return { verdicts: parseVerdicts(run.text), usage: run.usage };
+          return {
+            verdicts: parseVerdicts(run.text),
+            usage: run.usage,
+            stat: statFromRun("verifier", `${i + 1}/${shards.length}`, run),
+          };
         }),
         Math.min(config.concurrency, shards.length) || 1,
       );
@@ -1327,10 +1452,12 @@ export async function runReview(opts: {
           unverifiedCount += shard.entries.length;
           const e = r.reason as Error & { usage?: ChildUsage };
           errors.push(`verifier shard ${i + 1} (${where}) failed: ${e.message}`);
+          childRuns.push(statFromError("verifier", `${i + 1}/${shards.length}`, e, vPlan.model));
           if (e.usage) usageParts.push(e.usage);
           return;
         }
         usageParts.push(r.value.usage);
+        childRuns.push(r.value.stat);
         if (r.value.verdicts === null) {
           failedShards++;
           unverifiedCount += shard.entries.length;
@@ -1362,6 +1489,7 @@ export async function runReview(opts: {
   const coveredChunks = new Set(lensCoverage.keys());
   const uncoveredFiles = chunks.map((chunk, i) => (coveredChunks.has(i) ? [] : chunk.files.map((f) => f.path))).flat();
   const reviewedFiles = chunks.map((chunk, i) => (coveredChunks.has(i) ? chunk.files.map((f) => f.path) : [])).flat();
+  const durationMs = now() - startedAt;
   const report = renderReport({
     targetLabel: label,
     verifySkipped: !verifyEnabled,
@@ -1374,7 +1502,8 @@ export async function runReview(opts: {
     plannedLensCount: lensIds.length,
     bundle: { ...bundle, findings: capped },
     usage,
-    durationMs: now() - startedAt,
+    durationMs,
+    childRuns,
     priorNote,
   });
   const pipelineErrors = [...pipelineNotes, ...errors];
@@ -1406,6 +1535,10 @@ export async function runReview(opts: {
     usage,
     findingCount: capped.length,
     mode: config.mode,
+    childRuns,
+    startedAt,
+    durationMs,
+    target: label,
     notes: pipelineErrors,
   };
 }
@@ -1442,6 +1575,43 @@ export function reviewDeps(cwd: string, overrides?: Partial<ReviewDeps>): Review
  * gaps and a pointer to the full report. The parent agent gets the gist for a
  * few hundred tokens and reads the report file only when it needs detail —
  * the context-cost discipline the eval header commits to. */
+/** The stats sidecar, `<repo>/.pi/review/<callId>.stats.json`, next to the
+ *  report: everything the report's prose derives from, machine-readable, so
+ *  runs compare across time. The Dec 13 regression (every run pinned at the
+ *  timeout, 55M–559M tokens, zero reasoning) took a week of archaeology
+ *  because no artifact recorded the effective model or a per-child counter.
+ *  Written best-effort by the tool handler. */
+export interface ReviewStatsFile {
+  callId: string;
+  startedAt: string;
+  durationMs: number;
+  target: string;
+  mode: ReviewMode;
+  /** The resolved knobs the run used, so a sidecar is self-describing. */
+  config: ReviewConfig;
+  findings: number;
+  coverage: ReviewResult["coverage"];
+  notes: string[];
+  usage?: ChildUsage;
+  children: ChildRunStat[];
+}
+
+export function buildStatsFile(result: ReviewResult, config: ReviewConfig, callId: string): ReviewStatsFile {
+  return {
+    callId,
+    startedAt: new Date(result.startedAt).toISOString(),
+    durationMs: result.durationMs,
+    target: result.target,
+    mode: result.mode,
+    config,
+    findings: result.findingCount,
+    coverage: result.coverage,
+    notes: result.notes,
+    ...(result.usage ? { usage: result.usage } : {}),
+    children: result.childRuns,
+  };
+}
+
 export function summarizeForTool(result: ReviewResult, reportPath?: string): string {
   const lines: string[] = [];
   if (result.mode === "fast")

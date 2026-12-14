@@ -488,10 +488,31 @@ export function buildChildArgs(
   return args;
 }
 
+/** What a child actually did, as opposed to what it reported: the model that
+ *  ran (carrying any `:thinking` suffix it was given), the shape of its agent
+ *  loop, how long it took, whether it retried. Attached to every ChildRun and
+ *  to every rejection — a capped or stalled child is as accountable as a
+ *  finished one — so callers can print per-child lines and persist them. The
+ *  thinking signal is `usage.reasoning`: a model that can think reporting zero
+ *  reasoning tokens ran with thinking off, the configuration behind the Dec 13
+ *  review slowdown and invisible in every artifact at the time. */
+export interface ChildStats {
+  /** Model id the last attempt ran on; "pi default" when none was passed. */
+  model: string;
+  /** Explicit `--thinking` level given to the child, when one was. */
+  thinking?: string;
+  /** Attempts within this run: 1 unless a stall retry happened. */
+  attempts: number;
+  durationMs: number;
+  turns: number;
+  toolCalls: number;
+}
+
 /** What runChild resolves with: the child's final text plus its cumulative usage, when reported. */
 export interface ChildRun {
   text: string;
   usage?: ChildUsage;
+  stats: ChildStats;
 }
 
 /** Required fields of pi-ai's Usage, as it appears on JSON-mode assistant messages. */
@@ -742,24 +763,38 @@ export function runChild(
     let adopted = false;
     let completionSettled = false;
     let completionResolve!: (run: ChildRun) => void;
-    let completionReject!: (error: Error & { usage?: ChildUsage }) => void;
+    let completionReject!: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void;
     // The live child, so the abort listener and the adoption kill switch
     // always address the current attempt's process.
     let currentChild: ChildLike | undefined;
     // Prefix set when the first attempt fails model resolution, so the
     // eventual result says which model actually ran.
     let fallbackNote = "";
-
+    // The model the most recent attempt was spawned with, so the stats name the
+    // model that actually ran after a resolution-failure fallback.
+    let ranModel: string | undefined;
+    const childStats = (): ChildStats => ({
+      model: ranModel ?? "pi default",
+      ...(options.thinking ? { thinking: options.thinking } : {}),
+      attempts: 1,
+      durationMs: Date.now() - startedAt,
+      turns: progress.turns,
+      toolCalls: progress.toolCalls,
+    });
+    // Failure paths still burned tokens and tool calls: attach both so callers
+    // (the batch sum, per-child reports) credit them — the rejection alone
+    // would silently drop them.
+    const withAccounting = (err: Error & { usage?: ChildUsage; stats?: ChildStats }) => {
+      if (lastUsage) err.usage = lastUsage;
+      err.stats = childStats();
+    };
     const settle = (fn: () => void) => {
       if (settled) return;
       settled = true;
       fn();
     };
-
-    // Failure paths still burned tokens: attach the spend so callers (the batch
-    // sum) can credit it — the rejection alone would silently drop it.
     const rejectWith = (err: Error) => {
-      if (lastUsage) Object.assign(err, { usage: lastUsage });
+      withAccounting(err);
       reject(err);
     };
 
@@ -785,6 +820,9 @@ export function runChild(
       const toolNames = new Map<string, string>();
       const textBlocks = new Map<number, string>();
       progress.activeTools = [];
+      // Recorded before the spawn so even a spawn that throws synchronously
+      // reports the model that was asked for.
+      ranModel = attemptModel;
       // -e pairs are resolved once so every attempt (and the exit-error hint)
       // sees the same set; env folding happened earlier, in effectiveAgent —
       // a definition concern, not a runner concern.
@@ -817,7 +855,7 @@ export function runChild(
         if (adopted) {
           if (completionSettled) return;
           completionSettled = true;
-          if (lastUsage) Object.assign(error, { usage: lastUsage });
+          withAccounting(error);
           completionReject(error);
         } else settle(() => rejectWith(error));
       };
@@ -936,7 +974,7 @@ export function runChild(
         if (adopted) {
           if (completionSettled) return;
           completionSettled = true;
-          if (lastUsage) Object.assign(error, { usage: lastUsage });
+          withAccounting(error);
           completionReject(error);
         } else settle(() => rejectWith(error));
       }, timeoutMs);
@@ -960,7 +998,7 @@ export function runChild(
         if (adopted) {
           if (completionSettled) return;
           completionSettled = true;
-          if (lastUsage) Object.assign(error, { usage: lastUsage });
+          withAccounting(error);
           completionReject(error);
         } else settle(() => rejectWith(error));
       };
@@ -1034,9 +1072,10 @@ export function runChild(
       const finishClose = (
         code: number | null,
         fulfill: (run: ChildRun) => void,
-        fail: (error: Error & { usage?: ChildUsage }) => void,
+        fail: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void,
       ) => {
-        if (code === 0) fulfill({ text: fallbackNote + (lastText || "(no output)"), usage: lastUsage });
+        if (code === 0)
+          fulfill({ text: fallbackNote + (lastText || "(no output)"), usage: lastUsage, stats: childStats() });
         else {
           // A model the child cannot resolve is the extension-isolation trap —
           // but only claim it when the child truly ran extensionless; with -e
@@ -1054,7 +1093,7 @@ export function runChild(
             `Subagent "${agent.name}" exited with code ${code}: ${stderrBuf.slice(-500) || "no stderr"}${hint}`,
           );
           attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt, "exit");
-          if (lastUsage) Object.assign(error, { usage: lastUsage });
+          withAccounting(error);
           fail(error);
         }
       };
@@ -1108,6 +1147,7 @@ export function runChild(
         // caller's AbortSignal.
         signal?.removeEventListener("abort", onAbort);
         const wrapped = new Error(`Failed to spawn pi for subagent "${agent.name}": ${error.message}`);
+        withAccounting(wrapped);
         if (adopted) {
           if (completionSettled) return;
           completionSettled = true;

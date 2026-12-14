@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { onGoalParked, type GoalParkedEvent } from "../lib/goal-events";
 import { createTaskRegistry, getSharedTaskRegistry, publishSharedTaskRegistry, type BgTask } from "../lib/superbash";
+import type { ChildRun } from "../extensions/subagents";
 import {
   checkCompletion,
   checkEvidenceCoverage,
@@ -70,6 +71,12 @@ import {
   GOAL_STATE_TYPE,
   VERIFY_TIMEOUT_MS_DEFAULT,
 } from "../extensions/goal";
+
+/** Hand-built ChildRun: the judge reads text; stats are runChild's to fill. */
+const RUN = (text: string): ChildRun => ({
+  text,
+  stats: { model: "fake", attempts: 1, durationMs: 0, turns: 0, toolCalls: 0 },
+});
 
 const THEME = { fg: (_k: string, s: string) => s, bold: (s: string) => s, dim: (s: string) => s } as never;
 
@@ -438,7 +445,7 @@ describe("buildImpasseTask", () => {
       runChildFn: async (agent, task) => {
         sawAgentInstructions = String(agent.instructions);
         sawTask = task;
-        return { text: '{"impause":true}'.replace("impause", "impasse") };
+        return RUN('{"impause":true}'.replace("impause", "impasse"));
       },
     });
     const v = await judge.assessBlocked!(goal(), { workDigest: "", continuation: 1, maxContinuations: 5 }, "wall");
@@ -854,7 +861,7 @@ describe("createLlmSettleJudge", () => {
     const judge = createLlmSettleJudge({
       runChildFn: async (agent, task, model, options) => {
         seen.push({ agent, task, model, timeoutMs: options.timeoutMs, signal: options.signal });
-        return { text: 'verdict below\n{"verdict":"working","reason":"keep going"}' };
+        return RUN('verdict below\n{"verdict":"working","reason":"keep going"}');
       },
       sessionModel: () => ({ provider: "anthropic", id: "claude-opus-4.7" }),
     });
@@ -871,7 +878,7 @@ describe("createLlmSettleJudge", () => {
     const judge = createLlmSettleJudge({
       runChildFn: async (_a, _t, _m, options) => {
         signals.push(options.signal);
-        return { text: "{}" };
+        return RUN("{}");
       },
     });
     const ctrl = new AbortController();
@@ -885,14 +892,14 @@ describe("createLlmSettleJudge", () => {
       sessionModel: () => ({ provider: "x", id: "y" }),
       runChildFn: async (_a, _t, model) => {
         models.push(model);
-        return { text: "{}" };
+        return RUN("{}");
       },
     });
     await judge.assess(goal(), { workDigest: "", continuation: 1, maxContinuations: 1 });
     expect(models).toEqual(["glm-5.3"]);
   });
   it("an unparseable child reply is no opinion (fail-open is the caller's job)", async () => {
-    const judge = createLlmSettleJudge({ runChildFn: async () => ({ text: "looks fine to me" }) });
+    const judge = createLlmSettleJudge({ runChildFn: async () => RUN("looks fine to me") });
     expect(await judge.assess(goal(), { workDigest: "", continuation: 1, maxContinuations: 1 })).toBeUndefined();
   });
   it("a child failure propagates for the settle boundary to fail open", async () => {
@@ -4002,7 +4009,7 @@ describe("registerGoalTool", () => {
         maxContinuations: 10,
         judgeRunChildFn: async (_agent, _task, model, options) => {
           seen.push({ model, timeoutMs: options.timeoutMs, signal: options.signal });
-          return { text: '{"verdict":"working","reason":"r"}' };
+          return RUN('{"verdict":"working","reason":"r"}');
         },
       });
       await tools.get(GOAL_TOOL_NAME)!.execute("1", { action: "set", objective: "ship it" });
@@ -4085,7 +4092,7 @@ describe("registerGoalTool", () => {
         judgeTimeoutMs: 45_000,
         judgeRunChildFn: async (_agent, _task, model, options) => {
           seen.push({ model, timeoutMs: options.timeoutMs });
-          return { text: '{"verdict":"working","reason":"r"}' };
+          return RUN('{"verdict":"working","reason":"r"}');
         },
       });
       await tools.get(GOAL_TOOL_NAME)!.execute("1", { action: "set", objective: "ship it" });
