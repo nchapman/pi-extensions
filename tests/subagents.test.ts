@@ -1086,6 +1086,60 @@ describe("runChild", () => {
     }
   });
 
+  it("rpc: a grace kill after agent_settled keeps the completed run, it does not fail it", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = fakeChild();
+      // A teardown that ignores SIGTERM and has to be forced.
+      child.kill = (signal?: string) => {
+        child.killSignals.push(signal ?? "");
+        if (signal === "SIGKILL") child.close(null);
+      };
+      const promise = runChild(AGENT, "task", undefined, { timeoutMs: 60_000, transport: "rpc" }, () => child);
+      child.stdoutEmit(`${jsonLine("all done")}\n`);
+      child.stdoutEmit(settledLine());
+      vi.advanceTimersByTime(10_000);
+      expect(child.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+      // The text arrived and the agent settled; the signal exit is teardown only.
+      expect((await promise).text).toBe("all done");
+
+      // A signal exit without a settled agent is still a failure.
+      const hung = fakeChild();
+      hung.kill = (signal?: string) => {
+        if (signal === "SIGKILL") hung.close(null);
+      };
+      const p2 = runChild(AGENT, "task", undefined, { timeoutMs: 60_000, transport: "rpc" }, () => hung);
+      hung.stdoutEmit(`${jsonLine("mid-run")}\n`);
+      hung.kill("SIGKILL");
+      await expect(p2).rejects.toThrow(/exited with code null/);
+
+      // Nor may the hard timeout or the idle watchdog land inside the grace
+      // window: a settled run is complete, and the grace owns the teardown.
+      const slowExit = fakeChild();
+      slowExit.kill = (signal?: string) => {
+        slowExit.killSignals.push(signal ?? "");
+        // Asynchronous, like a real kill: the handler's own rejection would
+        // land first if it did not stand down.
+        if (signal === "SIGKILL") queueMicrotask(() => slowExit.close(null));
+      };
+      const p3 = runChild(
+        AGENT,
+        "task",
+        undefined,
+        { timeoutMs: 5000, idleTimeoutMs: 100, transport: "rpc" },
+        () => slowExit,
+      );
+      slowExit.stdoutEmit(`${jsonLine("done too")}\n`);
+      slowExit.stdoutEmit(settledLine());
+      vi.advanceTimersByTime(5000);
+      vi.advanceTimersByTime(5000);
+      expect(slowExit.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+      expect((await p3).text).toBe("done too");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rpc: a child spawned without a piped stdin fails fast instead of stalling", async () => {
     const bare = fakeChild();
     delete (bare as { stdin?: unknown }).stdin; // a spawn that did not pipe stdin

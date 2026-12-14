@@ -1181,6 +1181,9 @@ export function runChild(
       });
 
       const timeout = setTimeout(() => {
+        // A settled agent (rpc) is a complete run; the shutdown grace owns its
+        // teardown from here — a timeout landing inside that window is not one.
+        if (shutdownStarted) return;
         child.kill("SIGKILL");
         const error = new Error(`Subagent "${agent.name}" timed out after ${Math.round(timeoutMs / 1000)}s`);
         attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
@@ -1202,6 +1205,7 @@ export function runChild(
       // the hard timeout does; 0 opts out (the option is on by default).
       const idleMs = resolveIdleTimeoutMs(options);
       const stall = () => {
+        if (shutdownStarted) return; // silence while shutting down is expected
         child.kill("SIGKILL");
         const silentFor = Math.max(1, Math.round((Date.now() - lastActivityAt) / 1000));
         const error = new Error(
@@ -1313,8 +1317,12 @@ export function runChild(
         }
       };
 
-      child.on("close", (code) => {
+      child.on("close", (rawCode) => {
         if (abandoned) return;
+        // rpc: the agent settled and only the process teardown hung. The grace
+        // kill's signal exit must not turn a completed run into a failure —
+        // the run was over by pi's own account (agent_settled) before the kill.
+        const code = shutdownStarted && rawCode === null ? 0 : rawCode;
         cleanup();
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
         // Model-resolution failure: the child died before any inference —
