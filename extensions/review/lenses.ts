@@ -65,7 +65,10 @@ Start from the diff. Form specific review questions (Where is this called? Is th
 /** Output-token economy: generation speed is the wall-clock floor of this
  * pipeline (measured ~30k output tokens per finder child dominating its
  * runtime), so intermediate narration and serial tool calls are the cost
- * center — not thinking, which the default model runs without. Shared by
+ * center. Thinking tokens are generated tokens too — the default model thinks
+ * (a healthy turn emitted ~8k reasoning tokens), and that thinking is where
+ * it decides it has enough: it is why the default is the template's thinking-
+ * on rather than `:off`, whose measured finders never converged. Shared by
  * finder and verifier: the verifier's re-trace is the same kind of agent loop,
  * so it runs under the same discipline. */
 const TURN_ECONOMY_RULES = `## Turn economy

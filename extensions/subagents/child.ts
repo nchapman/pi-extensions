@@ -810,7 +810,7 @@ export function runChild(
         if (settled && !adopted) return;
         child.kill("SIGKILL");
         const error = new Error(
-          `Subagent "${agent.name}" exceeded its tool-call budget (${maxToolCalls} calls) without finishing — likely exploring without converging`,
+          `Subagent "${agent.name}" exceeded its tool-call budget (cap ${maxToolCalls}, made ${progress.toolCalls}, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
         ) as Error & { toolCallCap: true };
         error.toolCallCap = true;
         attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);

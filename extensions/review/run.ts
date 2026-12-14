@@ -157,7 +157,7 @@ export interface ReviewResult {
    * the report and exposed here so evals can record *why* a lens went quiet
    * (timeouts reaping slow finders look identical to "found nothing" in
    * findings alone). */
-  coverage: { errors: string[]; uncoveredFiles: string[]; lensCoverage: Record<number, string[]> };
+  coverage: { errors: string[]; uncoveredFiles: string[]; lensCoverage: Record<number, string[]>; lensGaps: string[] };
   usage?: ChildUsage;
   findingCount: number;
   /** Assurance level the review ran at (thorough or fast) — for disclosure. */
@@ -950,7 +950,7 @@ export async function runReview(opts: {
     return {
       report: `# Code review\n\nNo changes to review${emptyNote}.` + pipelineNotesBlock(pipelineNotes),
       findings: [],
-      coverage: { errors: [], uncoveredFiles: [], lensCoverage: {} },
+      coverage: { errors: [], uncoveredFiles: [], lensCoverage: {}, lensGaps: [] },
       findingCount: 0,
       mode: config.mode,
       notes: [...pipelineNotes],
@@ -973,7 +973,7 @@ export async function runReview(opts: {
         `# Code review\n\nAll changed files are excluded from review (lockfiles, logs, generated, or binary):\n${list}` +
         pipelineNotesBlock(pipelineNotes),
       findings: [],
-      coverage: { errors: [], uncoveredFiles: [], lensCoverage: {} },
+      coverage: { errors: [], uncoveredFiles: [], lensCoverage: {}, lensGaps: [] },
       findingCount: 0,
       mode: config.mode,
       notes: [...pipelineNotes],
@@ -1174,6 +1174,12 @@ export async function runReview(opts: {
       lensCoverage.set(runs[i].chunk, covered);
     }
   });
+  // Planned (lens, chunk) runs that never reported — the lens-level view of
+  // the errors above, so the tool summary can name the missing lens instead
+  // of just counting errors ("1 error(s)" does not say robustness is gone).
+  const lensGaps = runs
+    .filter((_, i) => findResults[i].status === "rejected" || "adopted" in findResults[i].value)
+    .map((r) => `${r.lens}/${r.chunk}`);
   const candidates = mergeFindings(findingLists);
 
   // Stage 2: verify.
@@ -1248,6 +1254,15 @@ export async function runReview(opts: {
           deps.spawnFn,
         ),
       );
+    // A verifier that judged some but not all candidates must not read as
+    // having verified all of them: the un-verdicted ones stay (fail-open) and
+    // are counted in the notes. Covers the single verifier and every shard.
+    const discloseVerdictShortfall = (applied: VerifiedBundle, n: number) => {
+      if (applied.unverdicted)
+        errors.push(
+          `verifier returned ${n - applied.unverdicted} of ${n} verdict(s); ${applied.unverdicted} candidate(s) left unverified`,
+        );
+    };
 
     // Verification may shard candidates by file: related claims (and a
     // cross-file mechanism) stay in one shard, each shard's diff is scoped to
@@ -1269,6 +1284,7 @@ export async function runReview(opts: {
         const run = await runVerifier(vTask, "verifier", candidates.length);
         if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
         bundle = applyVerdicts(candidates, parseVerdicts(run.text));
+        discloseVerdictShortfall(bundle, candidates.length);
         usageParts.push(run.usage);
       } catch (err) {
         const e = err as Error & { usage?: ChildUsage };
@@ -1330,6 +1346,7 @@ export async function runReview(opts: {
         bundle = { findings: candidates, rejected: [], unverified: true };
       } else {
         bundle = applyVerdicts(candidates, merged);
+        discloseVerdictShortfall(bundle, candidates.length);
         if (failedShards > 0)
           errors.push(
             `verification incomplete: ${unverifiedCount} candidate(s) left unverified (${failedShards} verifier shard(s) failed)`,
@@ -1384,6 +1401,7 @@ export async function runReview(opts: {
       errors,
       uncoveredFiles,
       lensCoverage: Object.fromEntries([...lensCoverage.entries()].map(([c, ls]) => [c, [...ls]])),
+      lensGaps,
     },
     usage,
     findingCount: capped.length,
@@ -1444,8 +1462,13 @@ export function summarizeForTool(result: ReviewResult, reportPath?: string): str
     lines.push(`[${f.severity}] ${f.file}${f.line ? `:${f.line}` : ""} — ${f.title}`);
   }
   const gaps = result.coverage.uncoveredFiles;
-  if (gaps.length > 0 || result.coverage.errors.length > 0) {
-    lines.push(`Coverage gaps: ${gaps.length} file(s) unreviewed, ${result.coverage.errors.length} error(s).`);
+  const lensGaps = result.coverage.lensGaps;
+  if (gaps.length > 0 || result.coverage.errors.length > 0 || lensGaps.length > 0) {
+    let line = `Coverage gaps: ${gaps.length} file(s) unreviewed, ${result.coverage.errors.length} error(s)`;
+    // Name the lens: "1 error(s)" does not tell the agent that robustness is
+    // missing. Bounded by the child cap, one short token per gap.
+    if (lensGaps.length > 0) line += `; lens not covered: ${lensGaps.join(", ")}`;
+    lines.push(`${line}.`);
   }
   if (reportPath) lines.push(`Full report: ${reportPath}`);
   if (result.findings.length > 0) lines.push(TRIAGE_GUIDANCE);

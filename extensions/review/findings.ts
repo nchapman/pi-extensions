@@ -174,6 +174,11 @@ export interface VerifiedBundle {
   rejected: Array<{ finding: Finding; reason: string }>;
   /** True when the verify stage produced no usable verdicts. */
   unverified: boolean;
+  /** Candidates the verifier returned no valid verdict for. They stay as
+   * findings (fail-open), but a verifier that judged 10 of 25 must not read
+   * as having verified 25 — the caller discloses the count. Absent on the
+   * fail-open paths, where `unverified` already covers every candidate. */
+  unverdicted?: number;
 }
 
 /** Apply verdicts to numbered candidates. Candidates without a verdict stay. */
@@ -188,10 +193,12 @@ export function applyVerdicts(candidates: Finding[], verdicts: Verdict[] | null)
   }
   const findings: Finding[] = [];
   const rejected: VerifiedBundle["rejected"] = [];
+  let unverdicted = 0;
   candidates.forEach((finding, i) => {
     const v = byId.get(i + 1);
     if (!v) {
       findings.push(finding);
+      unverdicted++;
       return;
     }
     if (v.verdict === "rejected") {
@@ -202,5 +209,5 @@ export function applyVerdicts(candidates: Finding[], verdicts: Verdict[] | null)
     findings.push(finding);
   });
   findings.sort(severityThenLocation);
-  return { findings, rejected, unverified: false };
+  return { findings, rejected, unverified: false, unverdicted };
 }

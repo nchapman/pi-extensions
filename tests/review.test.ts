@@ -593,7 +593,7 @@ describe("parseReviewConfig", () => {
         finding({ severity: "critical", title: "Bug one" }),
         finding({ file: "src/b.ts", line: 9, severity: "suggestion", title: "Nit" }),
       ],
-      coverage: { errors: [], uncoveredFiles: [], lensCoverage: {} },
+      coverage: { errors: [], uncoveredFiles: [], lensCoverage: {}, lensGaps: [] },
       findingCount: 2,
       mode: "thorough" as const,
       notes: [],
@@ -611,12 +611,18 @@ describe("parseReviewConfig", () => {
       ...full,
       findings: [],
       findingCount: 0,
-      coverage: { errors: ["finder died"], uncoveredFiles: ["src/x.ts"], lensCoverage: {} },
+      coverage: {
+        errors: ['finder robustness/0: Subagent "review-robustness" exceeded its tool-call budget'],
+        uncoveredFiles: ["src/x.ts"],
+        lensCoverage: {},
+        lensGaps: ["robustness/0"],
+      },
       mode: "thorough",
     });
     expect(gaps).toContain("No actionable findings.");
     expect(gaps).not.toContain("Triage:");
-    expect(gaps).toContain("Coverage gaps: 1 file(s) unreviewed, 1 error(s).");
+    // names the missing lens, not just an error count
+    expect(gaps).toContain("Coverage gaps: 1 file(s) unreviewed, 1 error(s); lens not covered: robustness/0.");
   });
 
   it("defaults without env (verification on, the measured config)", () => {
@@ -1323,11 +1329,13 @@ describe("verdicts", () => {
     expect(bundle.rejected).toHaveLength(1);
     expect(bundle.rejected[0].reason).toBe("guarded elsewhere");
     expect(bundle.unverified).toBe(false);
+    expect(bundle.unverdicted).toBe(0);
   });
 
-  it("keeps candidates without verdicts", () => {
+  it("keeps candidates without verdicts, and counts them", () => {
     const bundle = applyVerdicts(makeCandidates(), [{ id: 1, verdict: "rejected", reason: "no" }]);
     expect(bundle.findings).toHaveLength(2);
+    expect(bundle.unverdicted).toBe(2); // disclosed by the caller, never read as verified
   });
 
   it("ignores verdict ids outside the candidate range", () => {
@@ -1343,6 +1351,7 @@ describe("verdicts", () => {
     const bundle = applyVerdicts(makeCandidates(), null);
     expect(bundle.findings).toHaveLength(3);
     expect(bundle.unverified).toBe(true);
+    expect(bundle.unverdicted).toBeUndefined(); // fail-open covers every candidate; no per-candidate count
   });
 
   it("treats a non-empty but invalid verdict array as a broken verifier", () => {
@@ -3027,8 +3036,11 @@ describe("runReview", () => {
     });
     // one attempt only — a cap kill is not a stall, so there is no retry
     expect(spawn.tasks.filter((t) => t.includes("Correctness and logic"))).toHaveLength(1);
-    expect(result.coverage.errors.some((e) => e.includes("tool-call budget (3 calls)"))).toBe(true);
+    expect(result.coverage.errors.some((e) => e.includes("tool-call budget (cap 3, made 4"))).toBe(true);
     expect(result.coverage.lensCoverage[0]).not.toContain("correctness");
+    // the agent-facing summary names the missing lens, not just "1 error(s)"
+    expect(result.coverage.lensGaps).toEqual(["correctness/0"]);
+    expect(summarizeForTool(result)).toContain("lens not covered: correctness/0");
     expect(notes.some((n) => n.includes("stalled"))).toBe(false);
   });
 
@@ -3519,6 +3531,51 @@ describe("runReview", () => {
     expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
     expect(result.report).not.toContain("tool-call budget");
     expect(result.report).not.toContain("Verification stage failed");
+  });
+
+  it("discloses candidates the verifier returned no verdict for instead of trusting them", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    // Two candidates, one verdict: the second stays as a finding (fail-open)
+    // but is counted in the notes rather than passing as verified.
+    const spawn = fakeSpawn((task) => {
+      if (task.includes("Correctness and logic"))
+        return (
+          "```json\n" +
+          JSON.stringify([
+            { file: "src/a.ts", line: 2, severity: "critical", title: "A", detail: "D" },
+            { file: "src/b.ts", line: 2, severity: "important", title: "B", detail: "D" },
+          ]) +
+          "\n```"
+        );
+      if (task.startsWith("# Verify")) return '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```';
+      return "[]";
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
+    expect(result.coverage.errors).toContain("verifier returned 1 of 2 verdict(s); 1 candidate(s) left unverified");
+    expect(result.report).toContain("verifier returned 1 of 2 verdict(s)");
+    expect(result.report).not.toContain("Verification stage failed"); // partial, not total
   });
 
   it("verifies candidates in parallel file shards and maps verdicts back to global ids", async () => {

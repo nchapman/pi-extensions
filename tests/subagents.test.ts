@@ -918,7 +918,7 @@ describe("runChild", () => {
     }
     child.stdoutEmit(`${toolStartLine("c")}\n`); // the third call: one over the cap
     const err = (await promise.catch((e: unknown) => e)) as Error;
-    expect(err.message).toMatch(/exceeded its tool-call budget \(2 calls\)/);
+    expect(err.message).toMatch(/exceeded its tool-call budget \(cap 2, made 3, model /);
     expect(isToolCapError(err)).toBe(true);
     expect(isStalledError(err)).toBe(false);
     expect(child.killed).toBe(true);
