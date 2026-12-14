@@ -96,8 +96,12 @@ export interface ReviewConfig {
    * 87% of one such finder's calls walked a host package's dist tree at 1.6s
    * per cached turn until the 20-minute hard timeout — on every review from
    * the moment thinking-off went genuine, across four repos). With thinking
-   * on, healthy finders finish in a few dozen calls. 0 disables both the
-   * wrap-up and the kill (children then run on the print transport). */
+   * on, healthy finders finish in a few dozen calls. The default is a load
+   * knob, not a speed knob: on one diff, 25 found what 50 found (2 findings
+   * each, twice) on half the cumulative tokens (2.4–2.9M vs 4.9M), with wall
+   * time unchanged — the slow children are slow per turn (thinking), not per
+   * call. 0 disables both the wrap-up and the kill (children then run on the
+   * print transport). */
   maxToolCalls: number;
   /** Char budget for attaching changed files' current contents to finder
    * tasks — collapses the re-read round trips that dominate child wall time
@@ -157,7 +161,7 @@ export function parseReviewConfig(env: NodeJS.ProcessEnv): ReviewConfig {
     verifyShards: clampInt(env.PI_REVIEW_VERIFY_SHARDS, 1, 1, 16),
     timeoutMs: clampInt(env.PI_REVIEW_TIMEOUT_MS, 20 * 60_000, 10_000, 6 * 60 * 60_000),
     idleTimeoutMs,
-    maxToolCalls: clampInt(env.PI_REVIEW_MAX_TOOL_CALLS, 50, 0, 500),
+    maxToolCalls: clampInt(env.PI_REVIEW_MAX_TOOL_CALLS, 25, 0, 500),
     model: env.PI_REVIEW_MODEL?.trim() || DEFAULT_REVIEW_MODEL,
     verifyModel: env.PI_REVIEW_VERIFY_MODEL?.trim() || undefined,
     checkCmd: env.PI_REVIEW_CHECK_CMD?.trim() ?? "",

@@ -710,7 +710,7 @@ describe("parseReviewConfig", () => {
     expect(c.checkCmd).toBe("");
     expect(c.persist).toBe(true);
     expect(c.idleTimeoutMs).toBe(5 * 60_000);
-    expect(c.maxToolCalls).toBe(50);
+    expect(c.maxToolCalls).toBe(25); // same findings as 50 on half the tokens; a load knob, not a speed knob
   });
 
   it("accepts valid overrides and clamps invalid ones", () => {
@@ -743,9 +743,9 @@ describe("parseReviewConfig", () => {
     expect(c.idleTimeoutMs).toBe(10_000); // clamped to min
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "10" }).maxToolCalls).toBe(10);
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "0" }).maxToolCalls).toBe(0); // numeric zero disables
-    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "banana" }).maxToolCalls).toBe(50);
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "banana" }).maxToolCalls).toBe(25);
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "999" }).maxToolCalls).toBe(500); // clamped to max
-    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "" }).maxToolCalls).toBe(50); // blank is unset, not 0
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "" }).maxToolCalls).toBe(25); // blank is unset, not 0
     expect(c.model).toBe("ollama/qwen3");
     expect(c.checkCmd).toBe("npm run check");
     expect(c.persist).toBe(false);
