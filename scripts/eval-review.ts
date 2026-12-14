@@ -249,7 +249,8 @@ describe("eval: review pipeline on code-review-bench", () => {
       const judgeModel = JUDGE_MODEL ?? config.model; // default: the finders' model
       const model = effectiveModel();
       console.log(
-        `eval: ${selected.length} PRs, judge=${JUDGE ? "on" : "off"}, seed=${SEED}, model=${model}, judge model=${judgeModel ?? "(pi global default)"}`,
+        `eval: ${selected.length} PRs, judge=${JUDGE ? "on" : "off"}, seed=${SEED}, model=${model}, judge model=${judgeModel ?? "(pi global default)"}\n` +
+          `      mode=${config.mode}, budgets: ${config.mode === "fast" ? `${config.fastToolCalls} calls / ${config.fastTurns} turns` : `${config.maxToolCalls} calls`} (wrap-up; kill behind)`,
       );
 
       mkdirSync(RESULTS_DIR, { recursive: true });
@@ -304,6 +305,7 @@ describe("eval: review pipeline on code-review-bench", () => {
           cost,
           durationMs: Date.now() - startedAt,
           judge: judged.audit,
+          childRuns: review.childRuns,
         };
         // Coverage rides outside PrResult (it is review-pipeline diagnostics,
         // not matching data) but must persist: a quiet lens has to explain
@@ -383,6 +385,13 @@ describe("eval: review pipeline on code-review-bench", () => {
               // Attribution: the no-tree disclosure is part of the protocol —
               // pre-fix runs (no field) asserted a tree that did not exist.
               diffOnly: config.diffOnly,
+              // Attribution: the budgets are a variable across runs now (the
+              // wrap-up point, the mode's budgets) — a run must say which it used.
+              mode: config.mode,
+              budgets: {
+                toolCalls: config.mode === "fast" ? config.fastToolCalls : config.maxToolCalls,
+                turns: config.mode === "fast" ? config.fastTurns : 0,
+              },
               judgeModel: judgeModel ?? "(pi global default)",
               date: new Date().toISOString(),
             },

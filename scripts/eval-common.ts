@@ -24,7 +24,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentDef } from "../extensions/subagents";
 import { isExcludedPath, splitDiffFiles } from "../extensions/review";
-import type { DiffSection, Finding, Verdict } from "../extensions/review";
+import type { ChildRunStat, DiffSection, Finding, Verdict } from "../extensions/review";
 
 export interface GoldenIssue {
   pr_url: string;
@@ -278,6 +278,10 @@ export interface PrResult {
   totalTokens?: number;
   cost?: number;
   durationMs: number;
+  /** The review's per-child rows (model, calls, turns, time, outcome) — what
+   *  shows whether a budget bound on this PR. Absent on rows loaded from runs
+   *  recorded before budgets were a variable. */
+  childRuns?: ChildRunStat[];
 }
 
 export interface EvalMetrics {
