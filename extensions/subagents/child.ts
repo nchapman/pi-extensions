@@ -10,9 +10,9 @@
  * rather than killed and lost). */
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import {
@@ -37,9 +37,38 @@ export const MAX_CALL_TIMEOUT_MIN = 240;
  * and docs pin the contract. Tool executions are exempt (see runChild). */
 export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 
-/** The binary child agents run as: `PI_SUBAGENT_BIN` if set, otherwise `pi` on PATH. */
+/** Directories npm prepends to PATH under `npm run`/`npx`. A repo that
+ *  pins pi as a devDependency (for its extension types, as this one does) has
+ *  that copy shadow the installed pi there, so children would silently run an
+ *  older pi than the session. */
+const NPM_BIN_DIR_RE = /[/\\]node_modules[/\\]\.bin[/\\]?$/;
+
+/** The binary child agents run as: `PI_SUBAGENT_BIN` if set, otherwise the
+ *  first executable `pi` on PATH outside npm's `node_modules/.bin` shims (see
+ *  NPM_BIN_DIR_RE — measured: eval children ran the devDependency's 1.5.2 while
+ *  the session ran 1.10.0, and 1.5.2's provider sent the `developer` role to a
+ *  host that rejects it, so every judge call came back empty), then inside
+ *  them, else the bare name for spawn's own lookup. Only absolute PATH entries
+ *  are resolved here: a relative one would resolve differently under a child's
+ *  own cwd. */
 export function resolveChildCommand(env: NodeJS.ProcessEnv = process.env): string {
-  return env.PI_SUBAGENT_BIN?.trim() || "pi";
+  const override = env.PI_SUBAGENT_BIN?.trim();
+  if (override) return override;
+  const dirs = (env.PATH ?? "").split(delimiter).filter((d) => d && isAbsolute(d));
+  const ordered = [...dirs.filter((d) => !NPM_BIN_DIR_RE.test(d)), ...dirs.filter((d) => NPM_BIN_DIR_RE.test(d))];
+  const names = process.platform === "win32" ? ["pi.cmd", "pi.exe", "pi"] : ["pi"];
+  for (const dir of ordered) {
+    for (const name of names) {
+      const candidate = join(dir, name);
+      try {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      } catch {
+        // not here — keep looking
+      }
+    }
+  }
+  return "pi";
 }
 const DEFAULT_CONCURRENCY = 4;
 const STDERR_TAIL_MAX = 8 * 1024;

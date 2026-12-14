@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   adoptSubagentTask,
@@ -3297,12 +3297,40 @@ describe("renderSubagentResult", () => {
 });
 
 describe("resolveChildCommand", () => {
-  it("defaults to 'pi' from PATH when PI_SUBAGENT_BIN is unset", () => {
+  const root = mkdtempSync(join(tmpdir(), "subagent-bin-"));
+  const shim = join(root, "repo", "node_modules", ".bin");
+  const install = join(root, "install", "bin");
+  const exe = (p: string) => {
+    mkdirSync(p, { recursive: true });
+    const file = join(p, "pi");
+    writeFileSync(file, "#!/bin/sh\n");
+    chmodSync(file, 0o755);
+    return file;
+  };
+  mkdirSync(shim, { recursive: true });
+  mkdirSync(install, { recursive: true });
+
+  it("defaults to the bare 'pi' for spawn's own lookup when PATH holds no pi", () => {
     expect(resolveChildCommand({} as NodeJS.ProcessEnv)).toBe("pi");
+    expect(resolveChildCommand({ PATH: join(root, "nothing-here") } as NodeJS.ProcessEnv)).toBe("pi");
+  });
+
+  it("resolves the installed pi ahead of npm's node_modules/.bin shim", () => {
+    exe(shim);
+    const installed = exe(install);
+    // `npm run` prepends the shim dir; the devDependency copy must not win.
+    expect(resolveChildCommand({ PATH: `${shim}${delimiter}${install}` } as NodeJS.ProcessEnv)).toBe(installed);
+  });
+
+  it("uses the shim when it is the only pi on PATH, and ignores relative PATH entries", () => {
+    const shimmed = exe(shim);
+    expect(resolveChildCommand({ PATH: `${shim}${delimiter}.` } as NodeJS.ProcessEnv)).toBe(shimmed);
   });
 
   it("uses PI_SUBAGENT_BIN when set", () => {
-    expect(resolveChildCommand({ PI_SUBAGENT_BIN: "/custom/pi" } as NodeJS.ProcessEnv)).toBe("/custom/pi");
+    expect(resolveChildCommand({ PATH: `${shim}${delimiter}${install}`, PI_SUBAGENT_BIN: "/custom/pi" })).toBe(
+      "/custom/pi",
+    );
   });
 
   it("treats a whitespace PI_SUBAGENT_BIN as unset", () => {
