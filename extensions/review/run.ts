@@ -1113,6 +1113,7 @@ export async function runReview(opts: {
           {
             timeoutMs: config.timeoutMs,
             idleTimeoutMs: config.idleTimeoutMs,
+            maxToolCalls: config.maxToolCalls,
             signal,
             cwd: repoRoot,
             fallbackModel: plan.fallbackModel,
@@ -1224,6 +1225,7 @@ export async function runReview(opts: {
           {
             timeoutMs: config.timeoutMs,
             idleTimeoutMs: config.idleTimeoutMs,
+            maxToolCalls: config.maxToolCalls,
             signal,
             cwd: repoRoot,
             fallbackModel: vPlan.fallbackModel,

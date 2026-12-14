@@ -161,6 +161,13 @@ export interface RunChildOptions {
    * dead request (dropped connection, wedged provider stream) hangs silently
    * until killed. */
   idleTimeoutMs?: number;
+  /** Kill the child once it has started more than this many tool calls — the
+   * budget backstop for an agent that explores without converging (measured:
+   * a review finder spent 20 minutes walking the host package's dist tree and
+   * never reported; its output only ever arrives at the end, so there was
+   * nothing to salvage). The error carries `toolCallCap` (see isToolCapError)
+   * and is not a stall: a retry would repeat the walk. 0/undefined disables. */
+  maxToolCalls?: number;
   onUpdate?: (partial: AgentToolResult) => void;
   signal?: AbortSignal;
   /** Thinking level for the child (off…max). Resolved by the caller from
@@ -196,6 +203,13 @@ export type ChildOutcome = ChildRun | { adopted: true; id: string };
  * silently" failure that callers may worth retrying, unlike other errors. */
 export function isStalledError(reason: unknown): boolean {
   return reason instanceof Error && (reason as Error & { stalled?: boolean }).stalled === true;
+}
+
+/** True when the error is a tool-call-budget kill — the child kept calling
+ * tools past its cap without finishing. Not transient: callers must not retry
+ * it the way they retry a stall. */
+export function isToolCapError(reason: unknown): boolean {
+  return reason instanceof Error && (reason as Error & { toolCallCap?: boolean }).toolCallCap === true;
 }
 
 /**
@@ -784,6 +798,30 @@ export function runChild(
       let stderrBuf = "";
       let lastText = "";
 
+      // Tool-call budget: kill a child that keeps calling tools past its cap.
+      // A reviewer that has not reported after this many calls is exploring
+      // without converging, and its output only arrives at the end, so there
+      // is nothing to salvage — the caller discloses the lens as uncovered.
+      // Unlike a stall this is not transient (a retry repeats the walk), so
+      // the error carries its own marker. Survives adoption like the other
+      // kills; 0/undefined disables.
+      const maxToolCalls = options.maxToolCalls ?? 0;
+      const capToolCalls = () => {
+        if (settled && !adopted) return;
+        child.kill("SIGKILL");
+        const error = new Error(
+          `Subagent "${agent.name}" exceeded its tool-call budget (${maxToolCalls} calls) without finishing — likely exploring without converging`,
+        ) as Error & { toolCallCap: true };
+        error.toolCallCap = true;
+        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
+        if (adopted) {
+          if (completionSettled) return;
+          completionSettled = true;
+          if (lastUsage) Object.assign(error, { usage: lastUsage });
+          completionReject(error);
+        } else settle(() => rejectWith(error));
+      };
+
       const handleLine = (line: string) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -801,6 +839,9 @@ export function runChild(
             toolNames.set(callId, event.toolName ?? "tool");
             progress.toolCalls++;
             progress.activeTools = [...toolNames.values()];
+            // Past the budget the child is exploring, not working: kill on the
+            // first call over the cap so the lens fails in seconds, not minutes.
+            if (maxToolCalls > 0 && progress.toolCalls > maxToolCalls) capToolCalls();
           } else if (event.type === "tool_execution_end") {
             const callId = event.toolCallId ?? "";
             openToolRuns.delete(callId);

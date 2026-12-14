@@ -70,6 +70,15 @@ export interface ReviewConfig {
    * detector). Tool executions are exempt (see RunChildOptions.idleTimeoutMs).
    * 0 disables the watchdog. */
   idleTimeoutMs: number;
+  /** Kill a finder or verifier child that starts more than this many tool
+   * calls — the budget backstop for an agent that explores without
+   * converging. The evidence rules ask it to trace callers and guards, and for
+   * a diff that plugs into a dependency that walk leads into node_modules and
+   * never ends (measured: 87% of one finder's calls walked the host package's
+   * dist tree at 1.6s per cached turn until the 20-minute hard timeout — on
+   * every review from the moment thinking-off went genuine, across four
+   * repos). Healthy finders finish in a few dozen calls. 0 disables. */
+  maxToolCalls: number;
   /** Char budget for attaching changed files' current contents to finder
    * tasks — collapses the re-read round trips that dominate child wall time
    * (0 disables; always bounded by task headroom so the diff never truncates). */
@@ -126,6 +135,7 @@ export function parseReviewConfig(env: NodeJS.ProcessEnv): ReviewConfig {
     verifyShards: clampInt(env.PI_REVIEW_VERIFY_SHARDS, 1, 1, 16),
     timeoutMs: clampInt(env.PI_REVIEW_TIMEOUT_MS, 20 * 60_000, 10_000, 6 * 60 * 60_000),
     idleTimeoutMs,
+    maxToolCalls: clampInt(env.PI_REVIEW_MAX_TOOL_CALLS, 50, 0, 500),
     model: env.PI_REVIEW_MODEL?.trim() || DEFAULT_REVIEW_MODEL,
     verifyModel: env.PI_REVIEW_VERIFY_MODEL?.trim() || undefined,
     checkCmd: env.PI_REVIEW_CHECK_CMD?.trim() ?? "",

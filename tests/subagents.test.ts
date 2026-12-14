@@ -46,6 +46,7 @@ import {
   summarizeTask,
   renderSubagentResult,
   isStalledError,
+  isToolCapError,
   formatSubagentProgress,
   newProgress,
   attachPartial,
@@ -906,6 +907,47 @@ describe("runChild", () => {
     const promise = runChild(AGENT, "task", undefined, { timeoutMs: 30 }, () => child);
     await expect(promise).rejects.toThrow(/timed out after 0s/);
     expect(child.killed).toBe(true);
+  });
+
+  it("kills a child past its tool-call budget with a cap error that is not a stall", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, maxToolCalls: 2 }, () => child);
+    for (const id of ["a", "b"]) {
+      child.stdoutEmit(`${toolStartLine(id)}\n`);
+      child.stdoutEmit(`${toolEndLine(id)}\n`);
+    }
+    child.stdoutEmit(`${toolStartLine("c")}\n`); // the third call: one over the cap
+    const err = (await promise.catch((e: unknown) => e)) as Error;
+    expect(err.message).toMatch(/exceeded its tool-call budget \(2 calls\)/);
+    expect(isToolCapError(err)).toBe(true);
+    expect(isStalledError(err)).toBe(false);
+    expect(child.killed).toBe(true);
+  });
+
+  it("lets a child finish when its tool calls stay within the budget", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, maxToolCalls: 2 }, () => child);
+    for (const id of ["a", "b"]) {
+      child.stdoutEmit(`${toolStartLine(id)}\n`);
+      child.stdoutEmit(`${toolEndLine(id)}\n`);
+    }
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    expect((await promise).text).toBe("done");
+    expect(child.killed).toBe(false);
+  });
+
+  it("tool-call budget: 0 disables the cap", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, maxToolCalls: 0 }, () => child);
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      child.stdoutEmit(`${toolStartLine(id)}\n`);
+      child.stdoutEmit(`${toolEndLine(id)}\n`);
+    }
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    expect((await promise).text).toBe("done");
+    expect(child.killed).toBe(false);
   });
 
   it("kills a child that falls silent and rejects with a stall error", async () => {

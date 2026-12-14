@@ -99,6 +99,7 @@ const CONFIG = (over: Partial<ReviewConfig> = {}): ReviewConfig => ({
   verifyShards: 1,
   timeoutMs: 60_000,
   idleTimeoutMs: 300_000,
+  maxToolCalls: 50,
   model: undefined,
   verifyModel: undefined,
   checkCmd: "",
@@ -158,6 +159,28 @@ function silentChild(): ChildLike {
   (child as unknown as { stdout: EE; stderr: EE }).stdout = new EE();
   (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
   (child as unknown as { kill: (sig?: string) => void }).kill = () => queueMicrotask(() => child.emit("close", null));
+  return child as unknown as ChildLike;
+}
+
+/** A child that starts `n` tool calls and then waits to be killed — the
+ * shape of a finder exploring without converging, for exercising the
+ * tool-call budget end to end. */
+function childWithToolCalls(n: number): ChildLike {
+  const child = new EE() as unknown as { stdout: EE; stderr: EE } & EventEmitter;
+  (child as unknown as { stdout: EE; stderr: EE }).stdout = new EE();
+  (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
+  (child as unknown as { kill: (sig?: string) => void }).kill = () => queueMicrotask(() => child.emit("close", null));
+  queueMicrotask(() => {
+    for (let i = 0; i < n; i++) {
+      const line = JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: `c${i}`,
+        toolName: "read",
+        args: { path: "f" },
+      });
+      (child as unknown as { stdout: EE }).stdout.emit("data", Buffer.from(`${line}\n`));
+    }
+  });
   return child as unknown as ChildLike;
 }
 
@@ -592,6 +615,7 @@ describe("parseReviewConfig", () => {
     expect(c.checkCmd).toBe("");
     expect(c.persist).toBe(true);
     expect(c.idleTimeoutMs).toBe(5 * 60_000);
+    expect(c.maxToolCalls).toBe(50);
   });
 
   it("accepts valid overrides and clamps invalid ones", () => {
@@ -622,6 +646,10 @@ describe("parseReviewConfig", () => {
     expect(parseReviewConfig({ PI_REVIEW_VERIFY_SHARDS: "banana" }).verifyShards).toBe(1);
     expect(c.timeoutMs).toBe(10_000); // clamped to min
     expect(c.idleTimeoutMs).toBe(10_000); // clamped to min
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "10" }).maxToolCalls).toBe(10);
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "0" }).maxToolCalls).toBe(0); // numeric zero disables
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "banana" }).maxToolCalls).toBe(50);
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "999" }).maxToolCalls).toBe(500); // clamped to max
     expect(c.model).toBe("ollama/qwen3");
     expect(c.checkCmd).toBe("npm run check");
     expect(c.persist).toBe(false);
@@ -2935,6 +2963,42 @@ describe("runReview", () => {
     expect(openResult.report).toContain("**unverified**");
     expect(openResult.report).toContain("verification failed");
     expect(openResult.findingCount).toBe(1);
+  });
+
+  it("kills a finder past its tool-call budget, does not retry it, and discloses the gap", async () => {
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    // The correctness finder keeps opening files (the dependency-walk shape);
+    // the other lenses finish normally.
+    const spawn = (() => {
+      const tasks: string[] = [];
+      const fn = ((_c: string, args: string[], _o: unknown) => {
+        const task = String(args[args.lastIndexOf("--") + 1]);
+        tasks.push(task);
+        if (task.includes("Correctness and logic")) return childWithToolCalls(4);
+        return childWithMessage("[]");
+      }) as SpawnFn & { tasks: string[] };
+      fn.tasks = tasks;
+      return fn;
+    })();
+    const notes: string[] = [];
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ verify: false, maxToolCalls: 3 }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn, notify: (m: string) => notes.push(m) }) as never,
+    });
+    // one attempt only — a cap kill is not a stall, so there is no retry
+    expect(spawn.tasks.filter((t) => t.includes("Correctness and logic"))).toHaveLength(1);
+    expect(result.coverage.errors.some((e) => e.includes("tool-call budget (3 calls)"))).toBe(true);
+    expect(result.coverage.lensCoverage[0]).not.toContain("correctness");
+    expect(notes.some((n) => n.includes("stalled"))).toBe(false);
   });
 
   it("detects a stalled finder early, retries it, and keeps full coverage", async () => {
