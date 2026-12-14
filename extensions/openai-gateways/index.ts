@@ -27,6 +27,18 @@
  * explicitly selected. Accepted trade-off: the load-time fetch can hold a
  * short-lived process open up to its 15s timeout against a hanging (not
  * refusing) gateway.
+ *
+ * Thinking support is config-driven: gateway /models listings carry no
+ * reasoning signal (llama-swap declares tools/vision only), so discovery
+ * defaults every model to reasoning:false. A per-gateway `modelOverrides`
+ * map (pi's models.json vocabulary, keyed by exact model id) carries
+ * `reasoning` and `thinkingLevelMap` and is applied at the single catalog
+ * chokepoint — live discovery, stored fallback, and seeds all flow through
+ * it — so refreshes can never clobber the flags, in both the catalog pi
+ * sees and the models.json mirror headless children read. Deliberately
+ * narrow for now: only those two fields, overrides never add models, and
+ * unknown ids are inert. Auto-detection (e.g. probing the upstream) is
+ * deferred until the ideal gateway solution is settled.
  */
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -45,6 +57,7 @@ export interface StoredModel {
   id: string;
   name?: string;
   reasoning?: boolean;
+  thinkingLevelMap?: ThinkingLevelMap;
   input?: ("text" | "image")[];
   contextWindow?: number;
   maxTokens?: number;
@@ -53,6 +66,17 @@ export interface StoredModel {
 /** Chat-model member of pi's ProviderModelConfig union (the chat variant isn't exported at the package root). */
 export type ChatModel = Extract<ProviderModelConfig, { type?: "chat" }>;
 
+/** Pi thinking level → provider wire value; null hides the level. Derived from pi's chat config so the pin stays authoritative. */
+export type ThinkingLevelMap = NonNullable<ChatModel["thinkingLevelMap"]>;
+type ThinkingLevel = keyof ThinkingLevelMap;
+
+/** Per-model config override. Deliberately narrow: thinking support only (see header). */
+export interface ModelOverride {
+  reasoning?: boolean;
+  thinkingLevelMap?: ThinkingLevelMap;
+}
+export type ModelOverrides = Record<string, ModelOverride>;
+
 /** A validated gateway from the config file. */
 export interface Gateway {
   name: string;
@@ -60,6 +84,8 @@ export interface Gateway {
   apiKey: string;
   /** Hand-written seed catalog: last-resort fallback when the gateway is down and nothing is persisted. */
   seedModels: StoredModel[];
+  /** Config-driven per-model thinking flags, applied to every catalog path by exact id. */
+  modelOverrides: ModelOverrides;
   contextWindow: number;
   maxTokens: number;
 }
@@ -91,17 +117,12 @@ export function listingContextWindow(m: Record<string, unknown>): number | undef
  */
 export function listingInputModalities(m: Record<string, unknown>): ("text" | "image")[] {
   const arch =
-    typeof m.architecture === "object" && m.architecture !== null
-      ? (m.architecture as Record<string, unknown>)
-      : {};
+    typeof m.architecture === "object" && m.architecture !== null ? (m.architecture as Record<string, unknown>) : {};
   const mods = Array.isArray(arch.input_modalities) ? arch.input_modalities : [];
   return mods.includes("image") ? ["text", "image"] : ["text"];
 }
 
-export function toModels(
-  data: unknown[],
-  defaults: { contextWindow: number; maxTokens: number },
-): ChatModel[] {
+export function toModels(data: unknown[], defaults: { contextWindow: number; maxTokens: number }): ChatModel[] {
   return data
     .filter((m): m is Record<string, unknown> => {
       if (typeof m !== "object" || m === null) return false;
@@ -132,6 +153,7 @@ export function storedToModels(
       id: m.id,
       name: m.name ?? m.id,
       reasoning: m.reasoning ?? false,
+      ...(m.thinkingLevelMap !== undefined ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
       input: m.input ?? ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: m.contextWindow ?? defaults.contextWindow,
@@ -143,6 +165,74 @@ export function storedToModels(
 function parseTokenCount(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
   return Math.floor(value);
+}
+
+// Compile-time checked against pi's level union; the set is the runtime guard.
+const THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const satisfies readonly ThinkingLevel[];
+const THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVELS);
+
+/** Keep only known pi levels with string-or-null values; an empty result means "no map". */
+function parseThinkingLevelMap(value: unknown): ThinkingLevelMap | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const map: ThinkingLevelMap = {};
+  for (const [level, v] of Object.entries(value)) {
+    if (!THINKING_LEVEL_SET.has(level)) continue;
+    if (typeof v === "string" || v === null) map[level as ThinkingLevel] = v;
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
+}
+
+/** Parse one modelOverrides entry; null when no valid field survives (silent coercion, never throws). */
+function parseModelOverride(value: unknown): ModelOverride | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const m = value as Record<string, unknown>;
+  const reasoning = typeof m.reasoning === "boolean" ? m.reasoning : undefined;
+  const thinkingLevelMap = parseThinkingLevelMap(m.thinkingLevelMap);
+  if (reasoning === undefined && thinkingLevelMap === undefined) return null;
+  return {
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
+  };
+}
+
+/** Validate a gateway's modelOverrides map: non-object means absent, unusable entries drop silently. */
+export function parseModelOverrides(value: unknown): ModelOverrides {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  const overrides: ModelOverrides = {};
+  for (const [id, raw] of Object.entries(value)) {
+    if (id.length === 0) continue;
+    const override = parseModelOverride(raw);
+    if (override) overrides[id] = override;
+  }
+  return overrides;
+}
+
+/**
+ * Apply config overrides by exact model id. Never adds models, never mutates
+ * the input; a thinkingLevelMap replaces any persisted one wholesale (the
+ * config is the source of truth, matching how the mirror owns its entries).
+ */
+export function applyModelOverrides<T extends StoredModel>(
+  models: readonly T[],
+  overrides: ModelOverrides | undefined,
+): T[] {
+  if (!overrides) return [...models];
+  return models.map((model) => {
+    const override = overrides[model.id];
+    if (!override) return model;
+    const patch: ModelOverride = {};
+    if (override.reasoning !== undefined) patch.reasoning = override.reasoning;
+    if (override.thinkingLevelMap !== undefined) patch.thinkingLevelMap = override.thinkingLevelMap;
+    return { ...model, ...patch } as T;
+  });
 }
 
 /** Parse a hand-written seed model entry; null for entries without a usable id. */
@@ -157,6 +247,7 @@ function parseSeedModel(value: unknown): StoredModel | null {
     id: m.id,
     name: typeof m.name === "string" && m.name.length > 0 ? m.name : undefined,
     reasoning: m.reasoning === true ? true : undefined,
+    thinkingLevelMap: parseThinkingLevelMap(m.thinkingLevelMap),
     input: input && input.length > 0 ? input : undefined,
     contextWindow: parseTokenCount(m.contextWindow),
     maxTokens: parseTokenCount(m.maxTokens),
@@ -196,6 +287,7 @@ export function parseGateways(config: unknown): { gateways: Gateway[]; skipped: 
       baseUrl: entry.baseUrl.replace(/\/+$/, ""),
       apiKey: typeof entry.apiKey === "string" && entry.apiKey.length > 0 ? entry.apiKey : DEFAULT_API_KEY,
       seedModels: seeds,
+      modelOverrides: parseModelOverrides(entry.modelOverrides),
       contextWindow: parseTokenCount(entry.contextWindow) ?? DEFAULT_CONTEXT_WINDOW,
       maxTokens: parseTokenCount(entry.maxTokens) ?? DEFAULT_MAX_TOKENS,
     });
@@ -258,6 +350,7 @@ export function mirrorProviderEntry(gateway: Gateway, models: readonly StoredMod
       id: m.id,
       ...(m.name !== undefined ? { name: m.name } : {}),
       ...(m.reasoning !== undefined ? { reasoning: m.reasoning } : {}),
+      ...(m.thinkingLevelMap !== undefined ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
       ...(m.input !== undefined ? { input: [...m.input] } : {}),
       ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
       ...(m.maxTokens !== undefined ? { maxTokens: m.maxTokens } : {}),
@@ -396,12 +489,19 @@ export default function (pi: ExtensionAPI, deps: GatewayDeps = {}) {
   // the last write wins with the newest catalogs — a local cache, not a ledger.
   const catalogs = new Map<string, readonly StoredModel[]>();
   const flushMirror = (warnOnTakeover: boolean) => writeModelsJsonMirror(gateways, catalogs, deps, { warnOnTakeover });
-  const mirrorCatalog = (gateway: Gateway, models: readonly StoredModel[]) => {
-    catalogs.set(gateway.name, models);
+  // Single catalog chokepoint: config overrides are applied here so every
+  // path (catch-up fetch, refreshModels, fallbacks) carries them into both
+  // the mirror and the returned catalog — discovery can never clobber them.
+  const mirrorCatalog = <T extends StoredModel>(gateway: Gateway, models: readonly T[]): T[] => {
+    const catalog = applyModelOverrides(models, gateway.modelOverrides);
+    catalogs.set(gateway.name, catalog);
     flushMirror(false);
+    return catalog;
   };
   for (const gateway of gateways) {
-    if (gateway.seedModels.length > 0) catalogs.set(gateway.name, gateway.seedModels);
+    if (gateway.seedModels.length > 0) {
+      catalogs.set(gateway.name, applyModelOverrides(gateway.seedModels, gateway.modelOverrides));
+    }
   }
   // Load flush announces takeovers of same-named existing entries; catalog
   // updates never do (they only ever rewrite our own entry).
@@ -426,20 +526,17 @@ export default function (pi: ExtensionAPI, deps: GatewayDeps = {}) {
         const signal = AbortSignal.any([context.signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS)]);
         try {
           const fresh = await fetchModels(gateway.baseUrl, signal, defaults(gateway));
-          mirrorCatalog(gateway, fresh);
-          return fresh;
+          return mirrorCatalog(gateway, fresh);
         } catch (error) {
           // Gateway blip: fall back to the last persisted catalog, then the
           // hand-written seed list. Only throw if we have nothing at all.
           const stored = storedToModels(context.stored?.models, defaults(gateway));
           if (stored.length > 0) {
-            mirrorCatalog(gateway, stored);
-            return stored;
+            return mirrorCatalog(gateway, stored);
           }
           const seeds = storedToModels(gateway.seedModels, defaults(gateway));
           if (seeds.length > 0) {
-            mirrorCatalog(gateway, seeds);
-            return seeds;
+            return mirrorCatalog(gateway, seeds);
           }
           throw new Error(
             `${gateway.name}: model refresh failed (${(error as Error).message}) and no cached or seeded catalog available`,

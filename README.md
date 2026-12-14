@@ -278,6 +278,34 @@ Configure local proxies and gateways (such as Ollama, vLLM, or LM Studio) in `~/
 
 The extension queries `<baseUrl>/models` and mirrors discovered models into pi's `~/.pi/agent/models.json`, ensuring headless and subagent runs can resolve them. Subagents can also load the extension directly (`extensions: [openai-gateways]` in the agent file, or `PI_SUBAGENT_EXTENSIONS`) — the child then discovers the live catalog itself instead of relying on the mirror.
 
+### Thinking levels for gateway models
+
+Gateway `/models` listings carry no reasoning signal, so discovered models default to `reasoning: false`. Declare thinking support per model with `modelOverrides` (pi's models.json vocabulary, keyed by exact model id); the flags survive every catalog refresh and are written into the mirror, so headless runs get them too:
+
+```json
+{
+  "yeti": {
+    "baseUrl": "http://yeti:8080/v1",
+    "modelOverrides": {
+      "qwen4-35b-a3b": {
+        "reasoning": true,
+        "thinkingLevelMap": {
+          "off": "off",
+          "minimal": null,
+          "low": "low",
+          "medium": null,
+          "high": "high",
+          "xhigh": "xhigh",
+          "max": null
+        }
+      }
+    }
+  }
+}
+```
+
+A string is the wire value sent for that pi thinking level; `null` hides the level, so `/thinking` offers exactly the model's supported set (here `off`/`low`/`high`/`xhigh`). Overrides apply by exact id — alias ids served by the gateway need their own entries — and never add models. Only `reasoning` and `thinkingLevelMap` are supported for now; invalid fields are dropped silently. Seed entries in `models` accept the same two fields as a fallback.
+
 ## Configuration
 
 Configuration is managed via environment variables. Invalid values fall back to safe documented defaults:

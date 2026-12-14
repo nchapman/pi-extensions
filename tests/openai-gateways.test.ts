@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  applyModelOverrides,
   default as registerGateways,
   fetchProviderModels,
   type Gateway,
@@ -128,6 +129,49 @@ describe("storedToModels", () => {
       maxTokens: 8192,
     });
   });
+
+  it("preserves a persisted thinkingLevelMap", () => {
+    const [model] = storedToModels(
+      [{ id: "qwen", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: null } }],
+      DEFAULTS,
+    );
+    expect(model.thinkingLevelMap).toEqual({ xhigh: "xhigh", max: null });
+  });
+});
+
+describe("applyModelOverrides", () => {
+  const models = [
+    { id: "a", reasoning: false },
+    { id: "b", reasoning: false },
+  ];
+
+  it("applies reasoning and thinkingLevelMap by exact id", () => {
+    const out = applyModelOverrides(models, { a: { reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } } });
+    expect(out[0]).toMatchObject({ id: "a", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } });
+    expect(out[1]).toEqual(models[1]);
+  });
+
+  it("ignores unknown ids and never adds models", () => {
+    expect(applyModelOverrides(models, { ghost: { reasoning: true } })).toEqual(models);
+  });
+
+  it("does not mutate the input", () => {
+    const input = [{ id: "a", reasoning: false }];
+    applyModelOverrides(input, { a: { reasoning: true } });
+    expect(input[0].reasoning).toBe(false);
+  });
+
+  it("returns the models unchanged for empty or absent overrides", () => {
+    expect(applyModelOverrides(models, {})).toEqual(models);
+    expect(applyModelOverrides(models, undefined)).toEqual(models);
+  });
+
+  it("replaces a persisted thinkingLevelMap wholesale", () => {
+    const out = applyModelOverrides([{ id: "a", thinkingLevelMap: { low: "old" } }], {
+      a: { thinkingLevelMap: { high: "new" } },
+    });
+    expect(out[0].thinkingLevelMap).toEqual({ high: "new" });
+  });
 });
 
 describe("parseGateways", () => {
@@ -186,6 +230,64 @@ describe("parseGateways", () => {
     expect(parseGateways(null)).toEqual({ gateways: [], skipped: ["config is not an object"] });
     expect(parseGateways("junk").skipped).toEqual(["config is not an object"]);
     expect(parseGateways([{ baseUrl: "http://x:1/v1" }]).skipped).toEqual(["config is not an object"]);
+  });
+
+  it("parses per-model modelOverrides", () => {
+    const { gateways, skipped } = parseGateways({
+      yeti: {
+        baseUrl: "http://yeti:8080/v1",
+        modelOverrides: {
+          "qwen4-35b-a3b": { reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: null } },
+        },
+      },
+    });
+    expect(skipped).toEqual([]);
+    expect(gateways[0].modelOverrides).toEqual({
+      "qwen4-35b-a3b": { reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: null } },
+    });
+  });
+
+  it("defaults to no overrides", () => {
+    const { gateways } = parseGateways({ g: { baseUrl: "http://g:8080/v1" } });
+    expect(gateways[0].modelOverrides).toEqual({});
+  });
+
+  it("coerces invalid override fields silently instead of throwing", () => {
+    const { gateways, skipped } = parseGateways({
+      g: {
+        baseUrl: "http://g:8080/v1",
+        modelOverrides: {
+          ok: { reasoning: false },
+          badReasoning: { reasoning: "yes" }, // no valid field left: entry dropped
+          unknownLevels: { thinkingLevelMap: { turbo: "fast", low: 3, high: "high" } }, // only high survives
+          emptyMap: { thinkingLevelMap: {} }, // dropped
+          notObject: "nope", // dropped
+          "": { reasoning: true }, // empty id dropped
+        },
+      },
+    });
+    expect(skipped).toEqual([]);
+    expect(gateways[0].modelOverrides).toEqual({
+      ok: { reasoning: false },
+      unknownLevels: { thinkingLevelMap: { high: "high" } },
+    });
+  });
+
+  it("treats a non-object modelOverrides as absent", () => {
+    for (const value of ["nope", 42, null, []]) {
+      const { gateways } = parseGateways({ g: { baseUrl: "http://g:8080/v1", modelOverrides: value } });
+      expect(gateways[0].modelOverrides).toEqual({});
+    }
+  });
+
+  it("parses thinkingLevelMap on seed models, dropping unknown levels", () => {
+    const { gateways } = parseGateways({
+      g: {
+        baseUrl: "http://g:8080/v1",
+        models: [{ id: "s", reasoning: true, thinkingLevelMap: { low: "low", bogus: "x" } }],
+      },
+    });
+    expect(gateways[0].seedModels).toEqual([{ id: "s", reasoning: true, thinkingLevelMap: { low: "low" } }]);
   });
 });
 
@@ -265,18 +367,35 @@ describe("mirrorProviderEntry", () => {
     baseUrl: "http://gw-a:8080/v1",
     apiKey: "local",
     seedModels: [],
+    modelOverrides: {},
     contextWindow: 262144,
     maxTokens: 65536,
   };
 
   it("carries the endpoint and only the defined model fields", () => {
     const entry = mirrorProviderEntry(gw, [
-      { id: "full", name: "Full", reasoning: true, input: ["text", "image"], contextWindow: 8192, maxTokens: 4096 },
+      {
+        id: "full",
+        name: "Full",
+        reasoning: true,
+        thinkingLevelMap: { xhigh: "xhigh" },
+        input: ["text", "image"],
+        contextWindow: 8192,
+        maxTokens: 4096,
+      },
       { id: "bare" },
     ]);
     expect(entry).toMatchObject({ baseUrl: "http://gw-a:8080/v1", api: "openai-completions", apiKey: "local" });
     expect(entry.models).toEqual([
-      { id: "full", name: "Full", reasoning: true, input: ["text", "image"], contextWindow: 8192, maxTokens: 4096 },
+      {
+        id: "full",
+        name: "Full",
+        reasoning: true,
+        thinkingLevelMap: { xhigh: "xhigh" },
+        input: ["text", "image"],
+        contextWindow: 8192,
+        maxTokens: 4096,
+      },
       { id: "bare" },
     ]);
   });
@@ -284,7 +403,15 @@ describe("mirrorProviderEntry", () => {
 
 describe("mergeMirrorIntoModelsJson", () => {
   const gateways: Gateway[] = [
-    { name: "yeti", baseUrl: "http://yeti:8080/v1", apiKey: "local", seedModels: [], contextWindow: 1, maxTokens: 2 },
+    {
+      name: "yeti",
+      baseUrl: "http://yeti:8080/v1",
+      apiKey: "local",
+      seedModels: [],
+      modelOverrides: {},
+      contextWindow: 1,
+      maxTokens: 2,
+    },
   ];
 
   it("creates the providers object for a missing file", () => {
@@ -340,7 +467,15 @@ describe("writeModelsJsonMirror", () => {
   });
 
   const gateways: Gateway[] = [
-    { name: "yeti", baseUrl: "http://yeti:8080/v1", apiKey: "local", seedModels: [], contextWindow: 1, maxTokens: 2 },
+    {
+      name: "yeti",
+      baseUrl: "http://yeti:8080/v1",
+      apiKey: "local",
+      seedModels: [],
+      modelOverrides: {},
+      contextWindow: 1,
+      maxTokens: 2,
+    },
   ];
 
   function makeFs(initial?: string) {
@@ -460,13 +595,14 @@ describe("registerGateways", () => {
       defaults: { contextWindow: number; maxTokens: number },
     ) => Promise<{ id: string }[]>,
     initialModelsJson?: string,
+    config: string = CONFIG,
   ) {
     const writes: string[] = [];
     let modelsJson = initialModelsJson;
     return {
       writes,
       deps: {
-        readFile: () => CONFIG,
+        readFile: () => config,
         modelsJsonPath: "/virtual/models.json",
         readModelsJson: () => {
           if (modelsJson === undefined) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
@@ -599,5 +735,95 @@ describe("registerGateways", () => {
     await expect(
       providers.get("gw-a")!.refreshModels({ signal: new AbortController().signal, stored: undefined }),
     ).rejects.toThrow("no cached or seeded catalog available");
+  });
+
+  // Config-driven thinking support: gateway listings carry no reasoning signal,
+  // so modelOverrides must survive every catalog path — live discovery, the
+  // stored fallback, and seeds — in both the returned catalog and the mirror.
+  const OVERRIDES_CONFIG = JSON.stringify({
+    "gw-a": {
+      baseUrl: "http://gw-a:8080/v1",
+      modelOverrides: {
+        "live-a": { reasoning: true, thinkingLevelMap: { minimal: null, medium: null, xhigh: "xhigh", max: null } },
+      },
+    },
+  });
+
+  it("config modelOverrides survive live discovery in the mirror and the returned catalog", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ data: [{ id: "live-a" }, { id: "live-b" }] })),
+    );
+    const { pi, providers } = makePi();
+    const { deps, lastMirror } = makeDeps(undefined, undefined, OVERRIDES_CONFIG);
+    registerGateways(pi, deps);
+
+    // The load-time catch-up fetch must not reset the override to reasoning:false.
+    // No seeds exist for gw-a, so the only write before refreshModels is the
+    // catch-up fetch's — wait on the override content itself, not just length.
+    await vi.waitFor(() => {
+      const models = lastMirror().providers["gw-a"].models;
+      expect(models).toHaveLength(2);
+      expect(models[0].reasoning).toBe(true);
+    });
+    const mirrored = lastMirror().providers["gw-a"].models as { id: string; reasoning: boolean }[];
+    expect(mirrored[0]).toMatchObject({
+      id: "live-a",
+      reasoning: true,
+      thinkingLevelMap: { minimal: null, medium: null, xhigh: "xhigh", max: null },
+    });
+    expect(mirrored[1]).toMatchObject({ id: "live-b", reasoning: false });
+
+    const models = (await providers.get("gw-a")!.refreshModels({
+      signal: new AbortController().signal,
+      stored: undefined,
+    })) as { id: string; reasoning: boolean }[];
+    expect(models[0]).toMatchObject({ id: "live-a", reasoning: true });
+    expect(models[1]).toMatchObject({ id: "live-b", reasoning: false });
+  });
+
+  it("applies config modelOverrides to the stored fallback catalog", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({}, 500)),
+    );
+    const { pi, providers } = makePi();
+    const { deps, lastMirror } = makeDeps(undefined, undefined, OVERRIDES_CONFIG);
+    registerGateways(pi, deps);
+
+    const models = (await providers.get("gw-a")!.refreshModels({
+      signal: new AbortController().signal,
+      stored: { models: [{ id: "live-a", reasoning: false }] },
+    })) as { id: string; reasoning: boolean }[];
+    expect(models[0]).toMatchObject({ id: "live-a", reasoning: true });
+    expect(lastMirror().providers["gw-a"].models[0]).toMatchObject({ id: "live-a", reasoning: true });
+  });
+
+  it("applies config modelOverrides to seeds at load and in the seed fallback", async () => {
+    const seedConfig = JSON.stringify({
+      "gw-b": {
+        baseUrl: "http://gw-b:8080/v1",
+        models: [{ id: "seed" }],
+        modelOverrides: { seed: { reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" } } },
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({}, 500)),
+    );
+    const { pi, providers } = makePi();
+    const { writes, deps } = makeDeps(undefined, undefined, seedConfig);
+    registerGateways(pi, deps);
+
+    const atLoad = JSON.parse(writes[0]);
+    expect(atLoad.providers["gw-b"].models).toEqual([
+      { id: "seed", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" } },
+    ]);
+
+    const models = (await providers.get("gw-b")!.refreshModels({
+      signal: new AbortController().signal,
+      stored: undefined,
+    })) as { id: string; reasoning: boolean }[];
+    expect(models).toMatchObject([{ id: "seed", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" } }]);
   });
 });
