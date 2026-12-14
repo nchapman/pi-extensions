@@ -209,5 +209,12 @@ export function applyVerdicts(candidates: Finding[], verdicts: Verdict[] | null)
     findings.push(finding);
   });
   findings.sort(severityThenLocation);
-  return { findings, rejected, unverified: false, unverdicted };
+  // A verifier that returned no usable verdict for any candidate verified
+  // nothing: that is a failed stage, not a clean pass.
+  return {
+    findings,
+    rejected,
+    unverified: candidates.length > 0 && unverdicted === candidates.length,
+    unverdicted,
+  };
 }

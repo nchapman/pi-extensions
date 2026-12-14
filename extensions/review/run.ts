@@ -145,7 +145,6 @@ export function defaultShell(cwd: string): (command: string) => Promise<string |
     });
 }
 
-/** Final outcome of a complete code review run, including formatted report, structured findings, and metadata. */
 /** One review child as it actually ran — the report's per-child row and the
  *  stats sidecar. `usage.reasoning` is the thinking signal: a model that can
  *  think reporting zero reasoning tokens ran with thinking off, the
@@ -153,7 +152,7 @@ export function defaultShell(cwd: string): (command: string) => Promise<string |
  *  55M–559M tokens) and visible in no artifact at the time. */
 export interface ChildRunStat {
   role: "finder" | "verifier";
-  /** `lens/chunk` for finders (`correctness/0`); `verifier` or `verifier i/n`. */
+  /** `lens/chunk` for finders (`correctness/0`); `verifier`, or `i/n` for a verifier shard. */
   label: string;
   status: "ok" | "error";
   /** Failure message, whole — the sidecar keeps it, the table shows its kind. */
@@ -240,6 +239,7 @@ export function renderChildRuns(runs: ChildRunStat[]): string[] {
   ];
 }
 
+/** Final outcome of a complete code review run, including formatted report, structured findings, and metadata. */
 export interface ReviewResult {
   report: string;
   /** Every pipeline note (wiring disclosures plus finder/verifier errors),
@@ -876,12 +876,15 @@ export async function withStallRetry(
   run: () => Promise<ChildRun>,
 ): Promise<ChildRun> {
   let carried: ChildUsage | undefined;
+  // Tracked apart from the carried usage: a child that stalls before its
+  // first response reports no usage, and that is the common stall.
+  let retried = false;
   for (let attempt = 1; ; attempt++) {
     try {
       const result = await run();
       const usage = sumUsages([carried, result.usage]);
       // A retried child's counters are its last attempt's; the row says so.
-      return carried ? { ...result, usage, stats: { ...result.stats, attempts: 2 } } : result;
+      return retried ? { ...result, usage, stats: { ...result.stats, attempts: result.stats.attempts + 1 } } : result;
     } catch (err) {
       // A cancelled review must not spawn retries; other errors are not stalls.
       if (attempt >= 2 || !isStalledError(err) || opts.signal?.aborted) {
@@ -890,9 +893,10 @@ export async function withStallRetry(
         const merged = sumUsages([carried, (err as { usage?: ChildUsage }).usage]);
         if (carried && merged) Object.assign(err as object, { usage: merged });
         const stats = (err as { stats?: ChildStats }).stats;
-        if (carried && stats) Object.assign(err as object, { stats: { ...stats, attempts: 2 } });
+        if (retried && stats) Object.assign(err as object, { stats: { ...stats, attempts: stats.attempts + 1 } });
         throw err;
       }
+      retried = true;
       carried = sumUsages([carried, (err as { usage?: ChildUsage }).usage]);
       opts.notify(
         `${opts.label} stalled (no output from the model, likely a dead request) — retrying, attempt 2 of 2`,
@@ -1376,11 +1380,14 @@ export async function runReview(opts: {
     // A verifier that judged some but not all candidates must not read as
     // having verified all of them: the un-verdicted ones stay (fail-open) and
     // are counted in the notes. Covers the single verifier and every shard.
-    const discloseVerdictShortfall = (applied: VerifiedBundle, n: number) => {
-      if (applied.unverdicted)
-        errors.push(
-          `verifier returned ${n - applied.unverdicted} of ${n} verdict(s); ${applied.unverdicted} candidate(s) left unverified`,
-        );
+    // Candidates from failed shards are already counted by the "verification
+    // incomplete" note, so only the shortfall beyond those is news; a total
+    // wipeout is the unverified banner's to disclose.
+    const discloseVerdictShortfall = (applied: VerifiedBundle, n: number, alreadyDisclosed = 0) => {
+      const unverdicted = applied.unverdicted ?? 0;
+      const shortfall = unverdicted - alreadyDisclosed;
+      if (applied.unverified || shortfall <= 0) return;
+      errors.push(`verifier returned ${n - unverdicted} of ${n} verdict(s); ${shortfall} candidate(s) left unverified`);
     };
 
     // Verification may shard candidates by file: related claims (and a
@@ -1457,13 +1464,15 @@ export async function runReview(opts: {
           return;
         }
         usageParts.push(r.value.usage);
-        childRuns.push(r.value.stat);
         if (r.value.verdicts === null) {
+          // The child finished; its output is what failed. The row says so.
+          childRuns.push({ ...r.value.stat, status: "error", error: "verifier returned unparseable verdicts" });
           failedShards++;
           unverifiedCount += shard.entries.length;
           errors.push(`verifier shard ${i + 1} (${where}): unparseable verdicts`);
           return;
         }
+        childRuns.push(r.value.stat);
         usable = true;
         for (const v of r.value.verdicts) {
           if (v.id >= 1 && v.id <= shard.entries.length) merged.push({ ...v, id: shard.entries[v.id - 1].index + 1 });
@@ -1473,7 +1482,7 @@ export async function runReview(opts: {
         bundle = { findings: candidates, rejected: [], unverified: true };
       } else {
         bundle = applyVerdicts(candidates, merged);
-        discloseVerdictShortfall(bundle, candidates.length);
+        discloseVerdictShortfall(bundle, candidates.length, unverifiedCount);
         if (failedShards > 0)
           errors.push(
             `verification incomplete: ${unverifiedCount} candidate(s) left unverified (${failedShards} verifier shard(s) failed)`,
@@ -1571,10 +1580,6 @@ export function reviewDeps(cwd: string, overrides?: Partial<ReviewDeps>): Review
   };
 }
 
-/** Compact agent-facing summary of a review: one line per finding plus coverage
- * gaps and a pointer to the full report. The parent agent gets the gist for a
- * few hundred tokens and reads the report file only when it needs detail —
- * the context-cost discipline the eval header commits to. */
 /** The stats sidecar, `<repo>/.pi/review/<callId>.stats.json`, next to the
  *  report: everything the report's prose derives from, machine-readable, so
  *  runs compare across time. The Dec 13 regression (every run pinned at the
@@ -1612,6 +1617,10 @@ export function buildStatsFile(result: ReviewResult, config: ReviewConfig, callI
   };
 }
 
+/** Compact agent-facing summary of a review: one line per finding plus coverage
+ * gaps and a pointer to the full report. The parent agent gets the gist for a
+ * few hundred tokens and reads the report file only when it needs detail —
+ * the context-cost discipline the eval header commits to. */
 export function summarizeForTool(result: ReviewResult, reportPath?: string): string {
   const lines: string[] = [];
   if (result.mode === "fast")

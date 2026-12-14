@@ -501,7 +501,8 @@ export interface ChildStats {
   model: string;
   /** Explicit `--thinking` level given to the child, when one was. */
   thinking?: string;
-  /** Attempts within this run: 1 unless a stall retry happened. */
+  /** Attempts within this run: 1, plus one for a model-resolution fallback
+   *  retry (runChild) and one for a stall retry (withStallRetry). */
   attempts: number;
   durationMs: number;
   turns: number;
@@ -773,10 +774,14 @@ export function runChild(
     // The model the most recent attempt was spawned with, so the stats name the
     // model that actually ran after a resolution-failure fallback.
     let ranModel: string | undefined;
+    // Bumped by the model-resolution fallback retry, which respawns inside
+    // this one run; withStallRetry adds its own retry on top.
+    let attempts = 1;
     const childStats = (): ChildStats => ({
       model: ranModel ?? "pi default",
-      ...(options.thinking ? { thinking: options.thinking } : {}),
-      attempts: 1,
+      // The level the child ran with, whether passed per-call or pinned on the agent.
+      ...((options.thinking ?? agent.thinking) ? { thinking: options.thinking ?? agent.thinking } : {}),
+      attempts,
       durationMs: Date.now() - startedAt,
       turns: progress.turns,
       toolCalls: progress.toolCalls,
@@ -826,11 +831,28 @@ export function runChild(
       // -e pairs are resolved once so every attempt (and the exit-error hint)
       // sees the same set; env folding happened earlier, in effectiveAgent —
       // a definition concern, not a runner concern.
-      const child = spawnFn(
-        resolveChildCommand(process.env),
-        buildChildArgs(agent, task, attemptModel, options.thinking, extensionArgs),
-        { stdio: ["ignore", "pipe", "pipe"], ...(options.cwd ? { cwd: options.cwd } : {}) },
-      );
+      let child: ChildLike;
+      try {
+        child = spawnFn(
+          resolveChildCommand(process.env),
+          buildChildArgs(agent, task, attemptModel, options.thinking, extensionArgs),
+          { stdio: ["ignore", "pipe", "pipe"], ...(options.cwd ? { cwd: options.cwd } : {}) },
+        );
+      } catch (error) {
+        // Same shape as the async spawn failure, so the caller sees one kind.
+        const wrapped = new Error(
+          `Failed to spawn pi for subagent "${agent.name}": ${error instanceof Error ? error.message : String(error)}`,
+        );
+        if (adopted) {
+          if (completionSettled) return;
+          completionSettled = true;
+          withAccounting(wrapped);
+          completionReject(wrapped);
+          return;
+        }
+        settle(() => rejectWith(wrapped));
+        return;
+      }
       currentChild = child;
       let stdoutBuf = "";
       let stderrBuf = "";
@@ -1125,6 +1147,7 @@ export function runChild(
         if (allowRetry && resolutionFailure && !signal?.aborted && options.fallbackModel !== firstModel) {
           const next = options.fallbackModel;
           fallbackNote = `[model fallback: "${firstModel ?? "the requested model"}" is unavailable in the child — ran on ${next ?? "pi's default model"}]\n`;
+          attempts++;
           startAttempt(next, false);
           return;
         }

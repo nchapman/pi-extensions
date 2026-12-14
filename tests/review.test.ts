@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { writeFile as writeFileAsync } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { EventEmitter } from "node:events";
@@ -1362,6 +1363,13 @@ describe("verdicts", () => {
     expect(bundle.unverdicted).toBeUndefined(); // fail-open covers every candidate; no per-candidate count
   });
 
+  it("treats zero verdicts for N candidates as a failed verifier, not a clean pass", () => {
+    const bundle = applyVerdicts(makeCandidates(), []);
+    expect(bundle.findings).toHaveLength(3);
+    expect(bundle.unverdicted).toBe(3);
+    expect(bundle.unverified).toBe(true); // banners the bundle instead of reading as verified
+  });
+
   it("treats a non-empty but invalid verdict array as a broken verifier", () => {
     expect(parseVerdicts('```json\n[{"id":1,"status":"confirmed"}]\n```')).toBeNull();
   });
@@ -1950,6 +1958,17 @@ describe("withStallRetry", () => {
     expect((error as Error & { stats?: ChildStats }).stats?.attempts).toBe(2);
   });
 
+  it("marks the retry even when the stalled attempt reported no usage — the common stall", async () => {
+    // A request that dies before its first response carries no usage; the
+    // retry marker must not depend on it (the tool path discards the notify).
+    let calls = 0;
+    const outcomes: Array<Promise<ChildRun>> = [Promise.reject(stallError()), Promise.resolve(RUN("done"))];
+    const result = await withStallRetry({ label: "v", notify: () => {} }, () => outcomes[calls++]!);
+    expect(calls).toBe(2);
+    expect(result.usage).toBeUndefined();
+    expect(result.stats.attempts).toBe(2);
+  });
+
   it("does not retry failures that are not stalls", async () => {
     let calls = 0;
     await expect(
@@ -2038,6 +2057,26 @@ describe("review tool", () => {
     expect(onDisk).toContain("Bug");
   });
 
+  it("writes the stats sidecar best-effort: a failed write is one summary line, the report path survives", async () => {
+    const tools = registerIn(sandbox, {
+      spawnFn: fakeSpawn(() => "[]"),
+      writeFile: async (p: string, data: string) => {
+        if (p.endsWith(".stats.json")) throw new Error("disk full");
+        return writeFileAsync(p, data);
+      },
+    });
+    const result = (await tools.get("review")!.execute("call_sf", { target: "tree" }, undefined, undefined, {
+      cwd: sandbox,
+      model: null,
+    } as never)) as { content: Array<{ type: string; text: string }> };
+    const text = result.content[0].text;
+    expect(text).toContain("Full report:");
+    expect(text).toContain("note: the stats sidecar could not be written to");
+    expect(text).toContain("(disk full)");
+    expect(readFileSync(path.join(sandbox, ".pi", "review", "call_sf.md"), "utf8")).toContain("# Code review");
+    expect(existsSync(path.join(sandbox, ".pi", "review", "call_sf.stats.json"))).toBe(false);
+  });
+
   it("surfaces bad targets as tool errors instead of throwing", async () => {
     const { tools } = register();
     const result = (await tools.get("review")!.execute("call_x", { target: "--model" }, undefined, undefined, {
@@ -2068,6 +2107,14 @@ describe("review tool", () => {
     expect(result.details.findingCount).toBe(1);
     expect(spawn.tasks.filter((t) => t.startsWith("# Code review"))).toHaveLength(2);
     expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(0);
+    // The sidecar records the config the run used (mode param included),
+    // one record per child, and the summary stays lean.
+    const stats = JSON.parse(readFileSync(path.join(sandbox, ".pi", "review", "call_fast.stats.json"), "utf8"));
+    expect(stats.config.mode).toBe("fast");
+    expect(stats.children).toHaveLength(2);
+    expect(stats.children.map((c: { role: string }) => c.role)).toEqual(["finder", "finder"]);
+    expect(stats.findings).toBe(1);
+    expect(result.content[0].text).not.toContain("stats sidecar");
   });
 
   /** Registration pinned to a given repo root: same wiring as register(),
@@ -2184,6 +2231,9 @@ describe("review tool", () => {
       const report = readFileSync(path.join(other, ".pi", "review", "call_skip.md"), "utf8");
       expect(report).toContain("check command skipped");
       expect(report).toContain("PI_REVIEW_CHECK_FOREIGN=1");
+      // the sidecar records the config the run used — the skip, not the env
+      const skipped = JSON.parse(readFileSync(path.join(other, ".pi", "review", "call_skip.stats.json"), "utf8"));
+      expect(skipped.config.checkCmd).toBe("");
       // explicit opt-in: the command runs, no skip note
       process.env.PI_REVIEW_CHECK_FOREIGN = "1";
       await tools.get("review")!.execute("call_run", { cwd: other, target: "tree" }, undefined, undefined, {
@@ -3189,6 +3239,8 @@ describe("runReview", () => {
     expect(result.coverage.lensCoverage[0]).toContain("correctness");
     expect(result.report).not.toContain("NOT COVERED");
     expect(notes.some((n) => n.includes("stalled"))).toBe(true);
+    // the retried finder's row says so — the only persisted trace of the retry
+    expect(result.childRuns.find((c) => c.label === "correctness/0")?.attempts).toBe(2);
   });
 
   it("discloses a twice-stalled finder as a coverage gap instead of hanging", async () => {
@@ -3849,6 +3901,8 @@ describe("runReview", () => {
     // a verified, b kept unverified (fail-open) — neither dropped nor trusted
     expect(result.findingCount).toBe(2);
     expect(result.report).toContain("verification incomplete: 1 candidate(s) left unverified");
+    // counted once: the failed shard's candidate is that note's, not also a verdict shortfall
+    expect(result.coverage.errors.filter((e) => e.startsWith("verifier returned"))).toEqual([]);
     expect(result.coverage.errors.some((e) => e.includes("verifier shard") && e.includes("failed"))).toBe(true);
     // a usable shard means no whole-bundle unverified banner
     expect(result.report).not.toContain("Verification stage failed");

@@ -833,6 +833,22 @@ describe("runChild", () => {
     expect(r.stats).toMatchObject({ model: "pi default", attempts: 1, turns: 2, toolCalls: 0 });
   });
 
+  it("stats record the thinking level pinned on the agent file when none is passed", async () => {
+    const child = fakeChild();
+    const promise = runChild({ ...AGENT, thinking: "low" }, "task", undefined, { timeoutMs: 5000 }, () => child);
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    expect((await promise).stats.thinking).toBe("low");
+  });
+
+  it("a spawn that throws synchronously rejects like an async spawn failure, with stats", async () => {
+    const err = (await runChild(AGENT, "task", "zai/glm-5.3", { timeoutMs: 5000 }, () => {
+      throw new Error("boom");
+    }).catch((e: unknown) => e)) as Error & { stats: ChildStats };
+    expect(err.message).toBe('Failed to spawn pi for subagent "reviewer": boom');
+    expect(err.stats).toMatchObject({ model: "zai/glm-5.3", attempts: 1, toolCalls: 0 });
+  });
+
   it("ignores malformed usage payloads", async () => {
     const child = fakeChild();
     const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000 }, () => child);
@@ -1243,6 +1259,8 @@ describe("runChild", () => {
     expect(spawns[1][spawns[1].indexOf("--model") + 1]).toBe("zai/glm-5.3");
     expect(r.text.startsWith('[model fallback: "antigravity/gemini-3" is unavailable')).toBe(true);
     expect(r.text.endsWith("done")).toBe(true);
+    // the row names the model that actually ran and counts the respawn
+    expect(r.stats).toMatchObject({ model: "zai/glm-5.3", attempts: 2 });
   });
 
   it("falls back to pi's default (no --model) when no fallbackModel is given", async () => {

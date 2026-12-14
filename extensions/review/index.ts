@@ -367,10 +367,14 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
         ...deps,
         spawnFn: tracked.spawnFn,
       });
+      // One config object for the run and its sidecar: the sidecar's whole
+      // point is recording the knobs the run actually used (mode param,
+      // --model via target, foreign-dir check skip), not the env's.
+      const runConfig = { ...prepared.config, model, verifyModel, mode };
       try {
         const result = await runReview({
           cwd: reviewCwd,
-          config: { ...prepared.config, model, verifyModel, mode },
+          config: runConfig,
           target: parsed.target,
           deps: full,
           signal,
@@ -413,7 +417,7 @@ export function registerReview(pi: ExtensionAPI, deps?: Partial<ReviewDeps>): vo
         // summary, never the loss of a finished review's report path.
         let statsNote = "";
         try {
-          await full.writeFile(statsPath, `${JSON.stringify(buildStatsFile(result, config, safeId), null, 2)}\n`);
+          await full.writeFile(statsPath, `${JSON.stringify(buildStatsFile(result, runConfig, safeId), null, 2)}\n`);
         } catch (err) {
           const why = err instanceof Error ? err.message : String(err);
           statsNote = `\nnote: the stats sidecar could not be written to ${statsPath} (${why}).`;
