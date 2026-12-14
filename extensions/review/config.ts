@@ -51,7 +51,11 @@ export function parseReviewMode(raw: unknown): ReviewMode {
 }
 
 export interface ReviewConfig {
-  /** Characters of diff per finder chunk (file-boundary aligned). */
+  /** Characters of diff per finder chunk. Chunks are spread evenly under
+   * this ceiling (a wave finishes when its slowest child does) and share a
+   * fixed byte envelope with `attachChars` — see TASK_MAX_BYTES in diff.ts:
+   * a full chunk leaves the envelope's remainder for attachments, so a larger
+   * chunkChars buys fewer children with less attached context each. */
   chunkChars: number;
   /** Cap on total finder children per review. */
   maxChildren: number;
@@ -86,7 +90,9 @@ export interface ReviewConfig {
   maxToolCalls: number;
   /** Char budget for attaching changed files' current contents to finder
    * tasks — collapses the re-read round trips that dominate child wall time
-   * (0 disables; always bounded by task headroom so the diff never truncates). */
+   * (0 disables). A ceiling, not an entitlement: the task travels as one
+   * argv argument under TASK_MAX_BYTES, so the diff and this budget compete
+   * for the same ~120KB and a child gets min(attachChars, envelope − diff). */
   attachChars: number;
   /** Model override for all stages. */
   model?: string;

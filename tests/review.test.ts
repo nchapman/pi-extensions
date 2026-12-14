@@ -1099,6 +1099,45 @@ describe("chunkDiffFiles", () => {
     expect(chunks).toHaveLength(1);
     expect(chunks[0].files).toHaveLength(1);
   });
+
+  const sized = (...sizes: number[]) => {
+    const base = splitDiffFiles(SAMPLE_DIFF)[0];
+    return sizes.map((chars, i) => ({ ...base, path: `src/${i}.ts`, chars }));
+  };
+
+  it("spreads a two-chunk diff evenly instead of filling the first chunk to the ceiling", () => {
+    // 93K + 43K greedy made the wave wait on the 93K child while the 43K child
+    // sat idle, and left the 93K child 21K of attachment headroom to the
+    // other's 71K. Same chunk count, same files — even sizes.
+    const files = sized(40_500, 5_900, 1_700, 6_100, 2_800, 22_900, 13_900, 4_300, 31_300, 7_200);
+    const chunks = chunkDiffFiles(files, 96_000);
+    expect(chunks).toHaveLength(2);
+    expect(chunks.map((c) => c.chars)).toEqual([57_000, 79_600]);
+    expect(chunks[0].files.map((f) => f.path)).toEqual(["src/0.ts", "src/1.ts", "src/2.ts", "src/3.ts", "src/4.ts"]);
+    expect(chunks[1].files).toHaveLength(5);
+    expect(chunks.every((c) => c.chars <= 96_000)).toBe(true);
+  });
+
+  it("never splits a file and never exceeds the ceiling when the even share does not align", () => {
+    // target 65K: 50K+50K would overshoot it, but closing there would leave
+    // 80K for one remaining slot that holds 96K — so the second chunk takes
+    // the 30K file rather than making a third chunk.
+    const chunks = chunkDiffFiles(sized(50_000, 50_000, 30_000), 96_000);
+    expect(chunks.map((c) => c.chars)).toEqual([50_000, 80_000]);
+  });
+
+  it("keeps order and the ceiling across three chunks", () => {
+    const files = sized(30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000);
+    const chunks = chunkDiffFiles(files, 96_000); // total 210K → 3 chunks, target 70K
+    // 30K units cannot hit 70K; 2/2/3 units is the smallest possible largest chunk
+    expect(chunks.map((c) => c.chars)).toEqual([60_000, 60_000, 90_000]);
+    expect(chunks.flatMap((c) => c.files).map((f) => f.path)).toEqual(files.map((f) => f.path));
+    expect(chunks.every((c) => c.chars <= 96_000)).toBe(true);
+  });
+
+  it("returns no chunks for no files", () => {
+    expect(chunkDiffFiles([], 96_000)).toEqual([]);
+  });
 });
 
 describe("guidelines", () => {

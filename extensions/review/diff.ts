@@ -85,15 +85,32 @@ export function syntheticNewFileDiff(p: string, content: string): string {
 }
 
 /**
- * Group files into chunks of at most `maxChars`, never splitting a file.
- * A single oversized file becomes its own chunk; the report discloses sizes.
+ * Group files into chunks under `maxChars`, never splitting a file, and
+ * spread the diff evenly over the fewest chunks that fit. Even matters for
+ * two reasons that are about wall time, not taste: a wave of finders finishes
+ * when its slowest member does, so the largest chunk sets the wave's time; and
+ * attachments get whatever the task byte envelope leaves after the diff
+ * (TASK_MAX_BYTES), so a greedy 93K chunk beside a 43K one gave the source
+ * files 21K of attachments and the tests 71K. A single oversized file becomes
+ * its own chunk; the report discloses sizes.
  */
 export function chunkDiffFiles(files: DiffFile[], maxChars: number): DiffChunk[] {
+  const total = files.reduce((a, f) => a + f.chars, 0);
+  if (files.length === 0) return [];
+  const count = Math.max(1, Math.ceil(total / maxChars));
+  const target = total / count;
   const chunks: DiffChunk[] = [];
   let current: DiffFile[] = [];
   let currentChars = 0;
-  for (const file of files) {
-    if (current.length > 0 && currentChars + file.chars > maxChars) {
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const remaining = files.slice(i).reduce((a, f) => a + f.chars, 0);
+    const slotsLeft = count - chunks.length;
+    // Close early at the even-share target only when the rest still fits in
+    // the slots left; the ceiling stays the hard rule (an oversized file or a
+    // lumpy tail can still yield more chunks than `count`).
+    const atTarget = currentChars + file.chars > target && remaining <= (slotsLeft - 1) * maxChars;
+    if (current.length > 0 && (atTarget || currentChars + file.chars > maxChars)) {
       chunks.push({ files: current, chars: currentChars });
       current = [];
       currentChars = 0;

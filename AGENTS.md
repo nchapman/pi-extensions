@@ -16,7 +16,7 @@ npm test                     # vitest only
 npx tsc --noEmit             # typecheck only
 npm run format               # prettier --write (run before committing; check:format to verify)
 npm run test:coverage
-npm run bench:recall         # benchmarks; bench:review-models for the review-model sweep
+npm run bench:recall         # benchmarks; bench:review-models for the review-model sweep, bench:review for a real review run with env knobs (sidecar per run)
 npm run eval:review          # review eval
 npm run warm:store           # pre-warm recall's vector store
 ```
