@@ -77,12 +77,12 @@ export interface ReviewConfig {
   idleTimeoutMs: number;
   /** Kill a finder or verifier child that starts more than this many tool
    * calls — the budget backstop for an agent that explores without
-   * converging. The evidence rules ask it to trace callers and guards, and for
-   * a diff that plugs into a dependency that walk leads into node_modules and
-   * never ends (measured: 87% of one finder's calls walked the host package's
-   * dist tree at 1.6s per cached turn until the 20-minute hard timeout — on
-   * every review from the moment thinking-off went genuine, across four
-   * repos). Healthy finders finish in a few dozen calls. 0 disables. */
+   * converging. The evidence rules ask it to trace callers and guards, and a
+   * child running without thinking never decides it has enough (measured: 87%
+   * of one such finder's calls walked a host package's dist tree at 1.6s per
+   * cached turn until the 20-minute hard timeout — on every review from the
+   * moment thinking-off went genuine, across four repos). With thinking on,
+   * healthy finders finish in a few dozen calls. 0 disables. */
   maxToolCalls: number;
   /** Char budget for attaching changed files' current contents to finder
    * tasks — collapses the re-read round trips that dominate child wall time
