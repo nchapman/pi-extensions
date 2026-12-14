@@ -59,10 +59,14 @@ export interface ReviewConfig {
   chunkChars: number;
   /** Cap on total finder children per review. */
   maxChildren: number;
-  /** Children in flight at once — the finder wave width, and the cap on
-   * verifier shards in flight at once (Stage 2 splits candidates by file
-   * into up to `verifyShards` pieces). Default matches maxChildren so
-   * two-chunk reviews run as one wave. */
+  /** Children in flight at once — the finder pool width, and the cap on
+   * verifier shards in flight (Stage 2 splits candidates by file into up to
+   * `verifyShards` pieces). A slot claim on the endpoint, not a speed knob:
+   * on the yeti pair (2 replicas × 262K) throughput measured flat from 2 to
+   * 4 children per replica while wall time swung ±40% with the model's
+   * exploration, and 1 per replica underfed (bench on one diff: c2 298s,
+   * c4 216–267s, c8 220–270s). 4 keeps each replica in spec-decode batch and
+   * leaves the other half of the endpoint to other agents. */
   concurrency: number;
   /** Verifier shards Stage 2 splits the candidates into (1–16). Default 1:
    * a single verifier. Each shard is a whole child that pays the same fixed
@@ -142,7 +146,7 @@ export function parseReviewConfig(env: NodeJS.ProcessEnv): ReviewConfig {
     chunkChars: clampInt(env.PI_REVIEW_CHUNK_CHARS, 96_000, 8_000, 512_000),
     attachChars: clampInt(env.PI_REVIEW_ATTACH_CHARS, 64_000, 0, 262_144),
     maxChildren: clampInt(env.PI_REVIEW_MAX_CHILDREN, 8, 1, 32),
-    concurrency: clampInt(env.PI_REVIEW_CONCURRENCY, 8, 1, 16),
+    concurrency: clampInt(env.PI_REVIEW_CONCURRENCY, 4, 1, 16),
     verifyShards: clampInt(env.PI_REVIEW_VERIFY_SHARDS, 1, 1, 16),
     timeoutMs: clampInt(env.PI_REVIEW_TIMEOUT_MS, 20 * 60_000, 10_000, 6 * 60 * 60_000),
     idleTimeoutMs,

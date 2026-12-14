@@ -641,7 +641,7 @@ describe("parseReviewConfig", () => {
     expect(c.chunkChars).toBe(96_000);
     expect(c.attachChars).toBe(64_000);
     expect(c.maxChildren).toBe(8);
-    expect(c.concurrency).toBe(8);
+    expect(c.concurrency).toBe(4); // a slot claim on a shared endpoint, not a speed knob (bench: flat 2–4/replica)
     expect(c.verifyShards).toBe(1); // one verifier: sharding is opt-in
     expect(c.model).toBe("yeti/qwen4-35b-a3b"); // template-default thinking: `:off` never converges
     expect(c.checkCmd).toBe("");
