@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { EventEmitter } from "node:events";
 import { EventEmitter as EE } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applyVerdicts,
   assembleAttachments,
@@ -240,6 +240,21 @@ function silentChild(): ChildLike {
   (child as unknown as { stdout: EE; stderr: EE }).stdout = new EE();
   (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
   (child as unknown as { kill: (sig?: string) => void }).kill = () => queueMicrotask(() => child.emit("close", null));
+  return child as unknown as ChildLike;
+}
+
+/** A child that starts one tool call which never returns — a search crawling
+ * `/` — for exercising the tool cap end to end. */
+function stuckChild(): ChildLike {
+  const child = silentChild() as unknown as { stdout: EE };
+  queueMicrotask(() =>
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        `${JSON.stringify({ type: "tool_execution_start", toolCallId: "t1", toolName: "find", args: {} })}\n`,
+      ),
+    ),
+  );
   return child as unknown as ChildLike;
 }
 
@@ -3584,6 +3599,42 @@ describe("runReview", () => {
     expect(notes.some((n) => n.includes("stalled"))).toBe(true);
     // the retried finder's row says so — the only persisted trace of the retry
     expect(result.childRuns.find((c) => c.label === "correctness/0")?.attempts).toBe(2);
+  });
+
+  it("retries a finder whose one tool call runs past the tool cap, and says so", async () => {
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    vi.stubEnv("PI_SUBAGENT_TOOL_TIMEOUT_MS", "20");
+    try {
+      // The correctness finder's first child starts a search that never
+      // returns; its second takes another route and succeeds.
+      let correctnessAttempts = 0;
+      const spawn = spawnRouting((task) => {
+        if (task.includes("Correctness and logic") && correctnessAttempts++ === 0) return stuckChild();
+        return childWithMessage("[]");
+      });
+      const notes: string[] = [];
+      const result = await runReview({
+        cwd: "/repo",
+        config: CONFIG({ verify: false }),
+        target: { kind: "uncommitted" },
+        deps: emptyDeps({ git, spawnFn: spawn, notify: (m: string) => notes.push(m) }) as never,
+      });
+      expect(spawn.tasks.filter((t) => t.includes("Correctness and logic"))).toHaveLength(2);
+      expect(result.coverage.errors).toEqual([]);
+      // the note names the tool, not a dead request — the provider is not at fault
+      expect(notes.some((n) => n.includes("stuck in one tool call"))).toBe(true);
+      expect(notes.some((n) => n.includes("no output from the model"))).toBe(false);
+      expect(result.childRuns.find((c) => c.label === "correctness/0")?.attempts).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("discloses a twice-stalled finder as a coverage gap instead of hanging", async () => {

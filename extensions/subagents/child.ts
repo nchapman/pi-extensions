@@ -140,6 +140,35 @@ export function resolveIdleTimeoutMs(options: Pick<RunChildOptions, "idleTimeout
   return options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 }
 
+/** Default cap on a single tool execution. pi's own bash tool moves a command
+ *  to the background at about this mark, so a tool still in the foreground past
+ *  it is a runaway, not a slow build — measured: a verifier's `find` crawling
+ *  `/` for 11+ minutes pinned the whole review while the idle watchdog, which
+ *  exempts tool runs, looked on. Exported so tests and docs pin the contract. */
+export const DEFAULT_TOOL_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** `PI_SUBAGENT_TOOL_TIMEOUT_MS`: how long one tool execution may run before
+ *  the child is written off. "0" disables (the sibling-knob convention);
+ *  missing or unparseable keeps the default — a tool that never returns is
+ *  the signal, so bad input fails toward detection, not away from it. */
+export function parseToolTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const raw = env.PI_SUBAGENT_TOOL_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_TOOL_TIMEOUT_MS;
+  const n = Number(raw);
+  if (n === 0) return 0;
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_TOOL_TIMEOUT_MS;
+}
+
+/** Resolve a run's tool cap: an explicit option wins (0 = off), an omitted one
+ *  reads the env knob, so every caller — the review pipeline, the subagent
+ *  tool — gets the default without threading it through call sites. */
+export function resolveToolTimeoutMs(
+  options: Pick<RunChildOptions, "toolTimeoutMs">,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  return options.toolTimeoutMs ?? parseToolTimeoutMs(env);
+}
+
 /** Parse PI_SUBAGENT_CONCURRENCY: maximum parallel child processes executed during batch runs. */
 export function parseConcurrency(env: NodeJS.ProcessEnv): number {
   const raw = Number(env.PI_SUBAGENT_CONCURRENCY);
@@ -153,6 +182,8 @@ export interface ChildLike {
   on(event: "close", cb: (code: number | null) => void): void;
   on(event: "error", cb: (error: Error) => void): void;
   kill(signal?: string): void;
+  /** OS process id — what makes a whole-group kill possible; fakes omit it. */
+  pid?: number;
   /** Present on the rpc transport, where stdin is the command channel. */
   stdin?: ChildStdin;
 }
@@ -171,6 +202,9 @@ export interface ChildStdin {
 export interface SpawnOptions {
   stdio: ["ignore" | "pipe", "pipe", "pipe"];
   cwd?: string;
+  /** Start the child as a process-group leader (POSIX), so one signal to the
+   *  group reaches the tool subprocesses it spawns — see killChildTree. */
+  detached?: boolean;
 }
 
 /** Function type for spawning subagent child processes. */
@@ -179,6 +213,30 @@ export type SpawnFn = (command: string, args: string[], options: SpawnOptions) =
 /** Default process spawner using Node's child_process.spawn. */
 export const defaultSpawn: SpawnFn = (command, args, options) =>
   nodeSpawn(command, args, options) as unknown as ChildLike;
+
+/** Kill a child together with every process it spawned. Children run as
+ *  process-group leaders (see startAttempt), so one signal to the group also
+ *  reaches tool subprocesses — a killed pi would otherwise orphan a runaway
+ *  `fd` or a server it started to keep running long after the run was written
+ *  off, and the group still exists once the leader is gone. Falls back to the
+ *  child alone where no group is left or the platform has none (and for fakes
+ *  without a pid). */
+export function killChildTree(child: ChildLike, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (pid !== undefined && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // no such group: the child and anything it spawned are already gone
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // already exited
+  }
+}
 
 /** pi's model-resolution failure on stderr — the child exits before any
  * inference, which is what makes runChild's fallback retry free. */
@@ -198,11 +256,16 @@ export interface RunChildOptions {
    * Stdout events (stream deltas, tool calls, tool results, retries) are the
    * child's heartbeat, but only while it is *between* tool executions: a
    * tool run in progress suspends the watchdog, because a long build or test
-   * emits nothing while it works and is healthy — the hard timeout remains
-   * the backstop there. What the window judges is the LLM wait itself: a
-   * dead request (dropped connection, wedged provider stream) hangs silently
-   * until killed. */
+   * emits nothing while it works — toolTimeoutMs bounds that wait instead.
+   * What the window judges is the LLM wait itself: a dead request (dropped
+   * connection, wedged provider stream) hangs silently until killed. */
   idleTimeoutMs?: number;
+  /** Kill the child once a single tool execution has run this long — the
+   *  backstop for a runaway search or a command that never exits, which the
+   *  idle watchdog deliberately exempts. The error is retryable like a stall
+   *  (see isStuckToolError): a second attempt usually picks another route.
+   *  Omitted reads PI_SUBAGENT_TOOL_TIMEOUT_MS (default 5 minutes); 0 = off. */
+  toolTimeoutMs?: number;
   /** Kill the child once it has started more than this many tool calls — the
    * budget backstop for an agent that explores without converging (measured:
    * a review finder spent 20 minutes walking the host package's dist tree and
@@ -273,6 +336,13 @@ export type ChildOutcome = ChildRun | { adopted: true; id: string };
  * silently" failure that callers may worth retrying, unlike other errors. */
 export function isStalledError(reason: unknown): boolean {
   return reason instanceof Error && (reason as Error & { stalled?: boolean }).stalled === true;
+}
+
+/** True when the error is a stuck-tool kill — one tool execution ran past
+ *  toolTimeoutMs. Retryable like a stall: the first attempt rarely repeats the
+ *  same runaway route, so a second one is cheaper than a lens lost. */
+export function isStuckToolError(reason: unknown): boolean {
+  return reason instanceof Error && (reason as Error & { stuckTool?: boolean }).stuckTool === true;
 }
 
 /** True when the error is a tool-call-budget kill — the child kept calling
@@ -940,7 +1010,7 @@ export function runChild(
     };
 
     const onAbort = () => {
-      currentChild?.kill("SIGKILL");
+      if (currentChild) killChildTree(currentChild, "SIGKILL");
       settle(() => rejectWith(signal?.reason ?? new Error(`Subagent "${agent.name}" aborted`)));
     };
 
@@ -957,7 +1027,9 @@ export function runChild(
       // missing one is healed at the next assistant message_start (the child
       // only requests again after every tool of the turn has finished) or when
       // the stdout cap discards data — both fail toward detection, never away.
-      const openToolRuns = new Set<string>();
+      /** Open tool executions by call id → start time: the idle watchdog's
+       *  exemption list, and what the tool cap measures against. */
+      const openToolRuns = new Map<string, number>();
       const toolNames = new Map<string, string>();
       const textBlocks = new Map<number, string>();
       progress.activeTools = [];
@@ -976,6 +1048,8 @@ export function runChild(
             : buildChildArgs(agent, task, attemptModel, options.thinking, extensionArgs),
           {
             stdio: rpc ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
+            // Group leader on POSIX: a kill then reaches tool subprocesses too.
+            ...(process.platform === "win32" ? {} : { detached: true }),
             ...(options.cwd ? { cwd: options.cwd } : {}),
           },
         );
@@ -1007,7 +1081,7 @@ export function runChild(
         // arrives, and the run would otherwise die on the idle watchdog as a
         // "stall" — the wrong diagnosis for a spawn wiring fault.
         abandoned = true;
-        child.kill("SIGKILL");
+        killChildTree(child, "SIGKILL");
         const error = new Error(`Subagent "${agent.name}" could not start: rpc transport requires a piped stdin`);
         withAccounting(error);
         if (adopted) {
@@ -1035,10 +1109,11 @@ export function runChild(
       // Unlike a stall this is not transient (a retry repeats the walk), so
       // the error carries its own marker. Survives adoption like the other
       // kills; 0/undefined disables.
+      const toolTimeoutMs = resolveToolTimeoutMs(options);
       const maxToolCalls = options.maxToolCalls ?? 0;
       const capToolCalls = () => {
         if (settled && !adopted) return;
-        child.kill("SIGKILL");
+        killChildTree(child, "SIGKILL");
         const error = new Error(
           `Subagent "${agent.name}" exceeded its tool-call budget (cap ${maxToolCalls}, made ${progress.toolCalls}, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
         ) as Error & { toolCallCap: true };
@@ -1054,7 +1129,7 @@ export function runChild(
 
       const capTurns = () => {
         if (settled && !adopted) return;
-        child.kill("SIGKILL");
+        killChildTree(child, "SIGKILL");
         const error = new Error(
           `Subagent "${agent.name}" exceeded its turn budget (cap ${maxTurns}, made ${progress.turns + 1} turns, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
         ) as Error & { turnCap: true };
@@ -1091,7 +1166,7 @@ export function runChild(
           // it is killed and its close ignored before the fallback respawn.
           if (rpc && event.type === "response" && event.command === "prompt" && event.success === false) {
             abandoned = true;
-            child.kill("SIGKILL");
+            killChildTree(child, "SIGKILL");
             cleanup(); // the abandoned attempt's timers must not outlive it
             const cause = event.error ?? "prompt refused";
             const retry =
@@ -1128,15 +1203,15 @@ export function runChild(
             shutdownStarted = true;
             child.stdin?.end();
             shutdownTimer = setTimeout(() => {
-              child.kill("SIGTERM");
-              shutdownTimer = setTimeout(() => child.kill("SIGKILL"), RPC_SHUTDOWN_GRACE_MS);
+              killChildTree(child, "SIGTERM");
+              shutdownTimer = setTimeout(() => killChildTree(child, "SIGKILL"), RPC_SHUTDOWN_GRACE_MS);
               shutdownTimer.unref?.();
             }, RPC_SHUTDOWN_GRACE_MS);
             shutdownTimer.unref?.();
           }
           if (event.type === "tool_execution_start") {
             const callId = event.toolCallId ?? "";
-            openToolRuns.add(callId);
+            openToolRuns.set(callId, Date.now());
             toolNames.set(callId, event.toolName ?? "tool");
             progress.toolCalls++;
             progress.activeTools = [...toolNames.values()];
@@ -1263,7 +1338,7 @@ export function runChild(
         // A settled agent (rpc) is a complete run; the shutdown grace owns its
         // teardown from here — a timeout landing inside that window is not one.
         if (shutdownStarted) return;
-        child.kill("SIGKILL");
+        killChildTree(child, "SIGKILL");
         const error = new Error(`Subagent "${agent.name}" timed out after ${Math.round(timeoutMs / 1000)}s`);
         attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
         // The hard timeout survives adoption: a backgrounded child still can't run forever.
@@ -1285,7 +1360,7 @@ export function runChild(
       const idleMs = resolveIdleTimeoutMs(options);
       const stall = () => {
         if (shutdownStarted) return; // silence while shutting down is expected
-        child.kill("SIGKILL");
+        killChildTree(child, "SIGKILL");
         const silentFor = Math.max(1, Math.round((Date.now() - lastActivityAt) / 1000));
         const error = new Error(
           `Subagent "${agent.name}" stalled: no output for ${silentFor}s (request likely dead)`,
@@ -1299,19 +1374,46 @@ export function runChild(
           completionReject(error);
         } else settle(() => rejectWith(error));
       };
+      // A tool run past its cap is a runaway (a search over `/`, a server that
+      // never exits): kill the child — and its tree, the runaway included —
+      // and fail retryably, so the review's second attempt can take another
+      // route instead of waiting out the hard timeout.
+      const stuckTool = (callId: string) => {
+        if (shutdownStarted) return;
+        killChildTree(child, "SIGKILL");
+        const startedAt = openToolRuns.get(callId) ?? Date.now();
+        const ranFor = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        const error = new Error(
+          `Subagent "${agent.name}" stuck: tool "${toolNames.get(callId) ?? "tool"}" ran for ${ranFor}s without finishing (runaway search or command)`,
+        ) as Error & { stuckTool: true };
+        error.stuckTool = true;
+        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
+        if (adopted) {
+          if (completionSettled) return;
+          completionSettled = true;
+          withAccounting(error);
+          completionReject(error);
+        } else settle(() => rejectWith(error));
+      };
       // Check often enough to notice promptly, never more than 5s between ticks;
       // unref'd so a forgotten watchdog can't hold the process open.
-      const watchdog =
-        idleMs > 0
-          ? setInterval(
-              () => {
-                if (settled && !adopted) return;
-                if (openToolRuns.size > 0) return; // a tool is executing — silence is expected
-                if (Date.now() - lastActivityAt >= idleMs) stall();
-              },
-              Math.max(100, Math.min(5_000, Math.floor(idleMs / 4))),
-            )
-          : undefined;
+      const watchdogWindow = Math.min(idleMs > 0 ? idleMs : Infinity, toolTimeoutMs > 0 ? toolTimeoutMs : Infinity);
+      const watchdog = Number.isFinite(watchdogWindow)
+        ? setInterval(
+            () => {
+              if (settled && !adopted) return;
+              for (const [callId, startedAt] of openToolRuns) {
+                if (toolTimeoutMs > 0 && Date.now() - startedAt >= toolTimeoutMs) {
+                  stuckTool(callId);
+                  return;
+                }
+              }
+              if (openToolRuns.size > 0) return; // a tool is executing — silence is expected
+              if (idleMs > 0 && Date.now() - lastActivityAt >= idleMs) stall();
+            },
+            Math.max(100, Math.min(5_000, Math.floor(watchdogWindow / 4))),
+          )
+        : undefined;
       watchdog?.unref?.();
 
       // Soft threshold: hand the still-running child to onAdopted and resolve
@@ -1336,7 +1438,9 @@ export function runChild(
               try {
                 id = options.onAdopted!({
                   completion,
-                  kill: () => currentChild?.kill("SIGKILL"),
+                  kill: () => {
+                    if (currentChild) killChildTree(currentChild, "SIGKILL");
+                  },
                   startedAt,
                   progress: () => formatSubagentProgress(progress, lastUsage),
                 });
@@ -1344,7 +1448,7 @@ export function runChild(
                 // Fence later events out of the completion path, kill the child,
                 // and fail the call — adoption never happened.
                 completionSettled = true;
-                currentChild?.kill("SIGKILL");
+                if (currentChild) killChildTree(currentChild, "SIGKILL");
                 settle(() => reject(error instanceof Error ? error : new Error(String(error))));
                 return;
               }
@@ -1372,6 +1476,17 @@ export function runChild(
         fulfill: (run: ChildRun) => void,
         fail: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void,
       ) => {
+        // The child is gone; anything left in its group is a tool process it
+        // outlived (a backgrounded command, a runaway search) and must not
+        // outlive the run. Real processes only — fakes have no pid, and a
+        // normal exit must not read as a kill on them.
+        if (child.pid !== undefined && process.platform !== "win32") {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            // nothing left in the group — the healthy case
+          }
+        }
         if (code === 0)
           fulfill({
             text: fallbackNote + (lastText || "(no output)"),

@@ -11,6 +11,7 @@ import {
   type ChildStats,
   type ChildUsage,
   isStalledError,
+  isStuckToolError,
   childModelPlan,
   runChild,
   runWithLimit,
@@ -932,7 +933,8 @@ export async function withStallRetry(
       return retried ? { ...result, usage, stats: { ...result.stats, attempts: result.stats.attempts + 1 } } : result;
     } catch (err) {
       // A cancelled review must not spawn retries; other errors are not stalls.
-      if (attempt >= 2 || !isStalledError(err) || opts.signal?.aborted) {
+      const retryable = isStalledError(err) || isStuckToolError(err);
+      if (attempt >= 2 || !retryable || opts.signal?.aborted) {
         // Earlier stalled attempts still spent tokens; their usage rides the
         // terminal error so callers crediting r.reason.usage see every child.
         const merged = sumUsages([carried, (err as { usage?: ChildUsage }).usage]);
@@ -943,8 +945,13 @@ export async function withStallRetry(
       }
       retried = true;
       carried = sumUsages([carried, (err as { usage?: ChildUsage }).usage]);
+      // A stuck tool (a search over `/`, a command that never exits) gets
+      // its own line: "no output from the model" would send the reader after
+      // the provider when the child was the one not letting go.
       opts.notify(
-        `${opts.label} stalled (no output from the model, likely a dead request) — retrying, attempt 2 of 2`,
+        isStuckToolError(err)
+          ? `${opts.label} stuck in one tool call (runaway search or command) — retrying, attempt 2 of 2`
+          : `${opts.label} stalled (no output from the model, likely a dead request) — retrying, attempt 2 of 2`,
         "warning",
       );
     }

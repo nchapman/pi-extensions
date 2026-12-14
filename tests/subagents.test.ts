@@ -26,7 +26,13 @@ import {
   resolveChildExtensions,
   resolveExtensionArgs,
   resolveIdleTimeoutMs,
+  isStuckToolError,
+  parseToolTimeoutMs,
+  resolveToolTimeoutMs,
   DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_TOOL_TIMEOUT_MS,
+  defaultSpawn,
+  killChildTree,
   refLabel,
   registerCommandsForAgents,
   registerSubagentCommands,
@@ -61,6 +67,7 @@ import {
   type ChildUsage,
   DEFAULT_WRAP_UP_MESSAGE,
   type SpawnFn,
+  type SpawnOptions,
 } from "../extensions/subagents";
 import { registerSuperbashExtension } from "../extensions/superbash";
 import {
@@ -1402,6 +1409,96 @@ describe("runChild", () => {
     expect(isStalledError(err)).toBe(true);
     expect(child.killed).toBe(true);
   });
+
+  it("kills a child whose single tool call runs past the tool timeout", async () => {
+    // A search crawling `/` never returns: the idle watchdog exempts tool runs,
+    // so this cap is the only thing standing between it and the hard timeout.
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, toolTimeoutMs: 20 }, () => child);
+    child.stdoutEmit(
+      `${JSON.stringify({ type: "tool_execution_start", toolCallId: "a", toolName: "find", args: {} })}\n`,
+    );
+    const err = (await promise.catch((e: unknown) => e)) as Error;
+    expect(err.message).toMatch(/stuck: tool "find" ran for \d+s without finishing \(runaway search or command\)/);
+    expect(isStuckToolError(err)).toBe(true);
+    expect(isStalledError(err)).toBe(false);
+    expect(child.killed).toBe(true);
+  });
+
+  it("lets a tool call that finishes inside the tool timeout pass", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, toolTimeoutMs: 400 }, () => child);
+    child.stdoutEmit(`${toolStartLine("a")}\n`);
+    await new Promise((r) => setTimeout(r, 60));
+    child.stdoutEmit(`${toolEndLine("a")}\n`);
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    expect((await promise).text).toBe("done");
+    expect(child.killed).toBe(false);
+  });
+
+  it("tool timeout: 0 disables the cap", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, toolTimeoutMs: 0 }, () => child);
+    child.stdoutEmit(`${toolStartLine("a")}\n`);
+    await new Promise((r) => setTimeout(r, 150));
+    child.stdoutEmit(`${toolEndLine("a")}\n`);
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    expect((await promise).text).toBe("done");
+    expect(child.killed).toBe(false);
+  });
+
+  it("reads the tool timeout from PI_SUBAGENT_TOOL_TIMEOUT_MS unless the option says otherwise", () => {
+    expect(parseToolTimeoutMs({})).toBe(DEFAULT_TOOL_TIMEOUT_MS);
+    expect(parseToolTimeoutMs({ PI_SUBAGENT_TOOL_TIMEOUT_MS: "1500" })).toBe(1500);
+    expect(parseToolTimeoutMs({ PI_SUBAGENT_TOOL_TIMEOUT_MS: "0" })).toBe(0);
+    expect(parseToolTimeoutMs({ PI_SUBAGENT_TOOL_TIMEOUT_MS: "soon" })).toBe(DEFAULT_TOOL_TIMEOUT_MS);
+    expect(resolveToolTimeoutMs({}, { PI_SUBAGENT_TOOL_TIMEOUT_MS: "1500" })).toBe(1500);
+    expect(resolveToolTimeoutMs({ toolTimeoutMs: 0 }, { PI_SUBAGENT_TOOL_TIMEOUT_MS: "1500" })).toBe(0);
+  });
+
+  it("spawns children as process-group leaders (POSIX) so a kill reaches their tools", async () => {
+    let seen: SpawnOptions | undefined;
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000 }, (_c, _a, options) => {
+      seen = options;
+      return child;
+    });
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    await promise;
+    expect(seen?.detached).toBe(process.platform === "win32" ? undefined : true);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "killChildTree takes down the subprocesses a child spawned, not just the child",
+    async () => {
+      // A real, tiny tree — node → sh → sleep. Killing the leader alone would
+      // orphan the sleep; this is the runaway `fd` case in miniature.
+      const leader = defaultSpawn(
+        process.execPath,
+        [
+          "-e",
+          'require("node:child_process").spawn("sh", ["-c", "sleep 30"], { stdio: "inherit" }); setInterval(() => {}, 1000)',
+        ],
+        { stdio: ["ignore", "pipe", "pipe"], detached: true },
+      );
+      const group = -leader.pid!;
+      const alive = () => {
+        try {
+          process.kill(group, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      await new Promise((r) => setTimeout(r, 400));
+      expect(alive()).toBe(true);
+      killChildTree(leader, "SIGKILL");
+      await vi.waitFor(() => expect(alive()).toBe(false), { timeout: 3000, interval: 50 });
+    },
+  );
 
   it("counts every stdout chunk as a heartbeat, so a chatty child never stalls", async () => {
     const child = fakeChild();
