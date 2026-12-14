@@ -14,15 +14,18 @@ import path from "node:path";
 // ---------------------------------------------------------------------------
 
 /** Default finder model — the self-hosted yeti pick ($0 marginal, local).
- * `qwen4-35b-a3b` is declared `reasoning: false` in models.json, so pi's
- * clampThinkingLevel collapses every requested level to `off`
- * (getSupportedThinkingLevels returns ["off"] for non-reasoning models) —
- * thinking is disabled regardless of the suffix. Measured 2026-12 on the
- * offline code-review-bench (10 PRs / 31 issues, deepseek-flash LLM judge):
- * 77.4% recall, 90.9% Critical/High @ $0/PR, ~166s/PR, 135.9k tokens/PR.
- * pi's `provider/id:thinking` suffix means PI_REVIEW_MODEL and --model still
- * override model and level together. Re-run npm run eval:review whenever
- * this changes. */
+ * `:off` is genuine thinking suppression: the gateway declares the model
+ * `reasoning: true` + a `thinkingLevelMap` (openai-gateways.json
+ * `modelOverrides`), so pi sends `reasoning_effort: "off"` — verified to
+ * suppress reasoning on the wire. Measured 2026-12 on the offline
+ * code-review-bench (10 PRs / 31 issues, deepseek-flash LLM judge): 77.4%
+ * recall, 90.9% Critical/High @ $0/PR, ~166s/PR, 135.9k tokens/PR — but
+ * that run predates genuine thinking-off: the model was `reasoning: false`
+ * then, pi sent no reasoning parameter, and the Qwen chat template
+ * defaulted thinking ON (the `:off` suffix was cosmetic). Re-run
+ * npm run eval:review to re-baseline. pi's `provider/id:thinking` suffix
+ * means PI_REVIEW_MODEL and --model still override model and level
+ * together. */
 export const DEFAULT_REVIEW_MODEL = "yeti/qwen4-35b-a3b:off";
 
 /** Review assurance level. `thorough` (default) is the full four-lens find →
