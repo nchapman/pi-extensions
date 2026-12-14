@@ -3,7 +3,11 @@
  * watchdogs, background adoption into the shared task registry, and the
  * bounded-concurrency driver for batch calls. The same event stream feeds a
  * bounded live-progress line exposed to `task` peek/check-in after adoption,
- * and a kill (timeout or stall) salvages the child's last partial text. */
+ * and a kill (timeout or stall) salvages the child's last partial text.
+ * Two transports: print (the task as the `-p` argument, unreachable once
+ * started) and rpc (the task on stdin, same events out, and a `steer` channel
+ * so a child nearing its tool-call budget is told to wrap up and report
+ * rather than killed and lost). */
 
 import { spawn as nodeSpawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -120,14 +124,23 @@ export interface ChildLike {
   on(event: "close", cb: (code: number | null) => void): void;
   on(event: "error", cb: (error: Error) => void): void;
   kill(signal?: string): void;
+  /** Present on the rpc transport, where stdin is the command channel. */
+  stdin?: ChildStdin;
 }
 
-/** Options accepted by a spawn: the piped stdio config (stdin is never
- * wired — tasks ride in argv) and an optional working directory, so a child
- * can run somewhere other than the parent's cwd (e.g. a review of another
- * repository whose finders must explore the reviewed tree). */
+export interface ChildStdin {
+  write(chunk: string): boolean;
+  end(): unknown;
+  on(event: "error", cb: (error: Error) => void): unknown;
+}
+
+/** Options accepted by a spawn: the piped stdio config — stdin ignored on
+ * the print transport (tasks ride in argv), a pipe on rpc (the command
+ * channel) — and an optional working directory, so a child can run somewhere
+ * other than the parent's cwd (e.g. a review of another repository whose
+ * finders must explore the reviewed tree). */
 export interface SpawnOptions {
-  stdio: ["ignore", "pipe", "pipe"];
+  stdio: ["ignore" | "pipe", "pipe", "pipe"];
   cwd?: string;
 }
 
@@ -168,6 +181,23 @@ export interface RunChildOptions {
    * nothing to salvage). The error carries `toolCallCap` (see isToolCapError)
    * and is not a stall: a retry would repeat the walk. 0/undefined disables. */
   maxToolCalls?: number;
+  /** Transport for the task. "print" (default): the task is the `-p` prompt
+   *  argument — one argv string under Linux's 128KB per-argument limit, and
+   *  no way to reach the child once it has started. "rpc": the task is a JSON
+   *  `prompt` command on stdin and events/responses return on stdout; no argv
+   *  limit, and the parent can steer the running child (`wrapUpAt`). Same exit
+   *  path: `agent_settled` closes stdin, pi exits, the close handler finishes. */
+  transport?: "print" | "rpc";
+  /** Tool-call count at which to steer the child to stop exploring and report
+   *  what it has, instead of losing everything to the `maxToolCalls` kill.
+   *  Sent once, as a user message at the next turn boundary (pi's `steer`);
+   *  `maxToolCalls` stays as the fail-safe behind it. Implies the rpc
+   *  transport. 0/undefined disables. */
+  wrapUpAt?: number;
+  /** The steering text. Default: a general stop-and-report instruction; a
+   *  caller with an output contract (a JSON array of findings or verdicts)
+   *  restates it so the child emits the contract rather than an apology. */
+  wrapUpMessage?: string;
   onUpdate?: (partial: AgentToolResult) => void;
   signal?: AbortSignal;
   /** Thinking level for the child (off…max). Resolved by the caller from
@@ -455,17 +485,14 @@ export function resolveExtensionArgs(
  * necessarily smaller), and the allowlist doubles as the MCP filter.
  * `--no-mcp` keeps children off MCP servers in every mode. Pure over its
  * inputs — no filesystem. */
-export function buildChildArgs(
+/** Flags shared by both transports — everything except how the task arrives. */
+function childArgs(
   agent: AgentDef,
-  task: string,
-  model?: string,
-  thinking?: string,
-  extensionArgs: readonly string[] = [],
+  model: string | undefined,
+  thinking: string | undefined,
+  extensionArgs: readonly string[],
 ): string[] {
   const args = [
-    "-p",
-    "--mode",
-    "json",
     "--no-session",
     "--no-extensions",
     "--no-mcp",
@@ -484,9 +511,42 @@ export function buildChildArgs(
   if (model) args.push("--model", model);
   const effectiveThinking = thinking ?? agent.thinking;
   if (effectiveThinking) args.push("--thinking", effectiveThinking);
-  args.push("--", task);
   return args;
 }
+
+export function buildChildArgs(
+  agent: AgentDef,
+  task: string,
+  model?: string,
+  thinking?: string,
+  extensionArgs: readonly string[] = [],
+): string[] {
+  return ["-p", "--mode", "json", ...childArgs(agent, model, thinking, extensionArgs), "--", task];
+}
+
+/** rpc transport: no `-p` and no task argument — the prompt command travels
+ *  on stdin, which is what lifts the argv size limit. */
+export function buildRpcChildArgs(
+  agent: AgentDef,
+  model?: string,
+  thinking?: string,
+  extensionArgs: readonly string[] = [],
+): string[] {
+  return ["--mode", "rpc", ...childArgs(agent, model, thinking, extensionArgs)];
+}
+
+/** Steering text when the caller gives none. */
+export const DEFAULT_WRAP_UP_MESSAGE =
+  "Tool-call budget reached. Stop exploring now and do not call any more tools. Write your final answer immediately with what you have established so far.";
+
+/** rpc prompt refusals that mean the model id did not resolve — the
+ *  counterpart of MODEL_NOT_FOUND_RE for the structured error path. */
+const MODEL_NOT_FOUND_RPC_RE = /^Model ("[^"]*" )?not found/i;
+
+/** How long pi gets to exit after `agent_settled` closed its stdin before it
+ *  is signaled. Shutdown is normally instant (measured 0.1s); the grace is for
+ *  a provider stream that has not unwound. */
+const RPC_SHUTDOWN_GRACE_MS = 5_000;
 
 /** What a child actually did, as opposed to what it reported: the model that
  *  ran (carrying any `:thinking` suffix it was given), the shape of its agent
@@ -506,6 +566,8 @@ export interface ChildStats {
    *  events. Zero from a model that can think means thinking was off — the
    *  configuration behind the Dec 13 review slowdown. */
   thinkingChars: number;
+  /** Tool-call count at which the child was steered to wrap up, when it was. */
+  wrappedUpAt?: number;
   /** Attempts within this run: 1, plus one for a model-resolution fallback
    *  retry (runChild) and one for a stall retry (withStallRetry). */
   attempts: number;
@@ -764,6 +826,9 @@ export function runChild(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const { onUpdate, signal } = options;
   const firstModel = model ?? agent.model;
+  // Steering needs the rpc transport; asking for it selects it.
+  const wrapUpAt = options.wrapUpAt ?? 0;
+  const rpc = options.transport === "rpc" || wrapUpAt > 0;
   // -e pairs are resolved once so every attempt (and the exit-error hint)
   // sees the same set; env folding happened earlier, in effectiveAgent —
   // a definition concern, not a runner concern.
@@ -790,6 +855,7 @@ export function runChild(
     // The model the most recent attempt was spawned with, so the stats name the
     // model that actually ran after a resolution-failure fallback.
     let ranModel: string | undefined;
+    let wrappedUpAt: number | undefined;
     // Bumped by the model-resolution fallback retry, which respawns inside
     // this one run; withStallRetry adds its own retry on top.
     let attempts = 1;
@@ -802,6 +868,7 @@ export function runChild(
       turns: progress.turns,
       toolCalls: progress.toolCalls,
       thinkingChars: progress.thinkingChars,
+      ...(wrappedUpAt !== undefined ? { wrappedUpAt } : {}),
     });
     // Failure paths still burned tokens and tool calls: attach both so callers
     // (the batch sum, per-child reports) credit them — the rejection alone
@@ -852,8 +919,13 @@ export function runChild(
       try {
         child = spawnFn(
           resolveChildCommand(process.env),
-          buildChildArgs(agent, task, attemptModel, options.thinking, extensionArgs),
-          { stdio: ["ignore", "pipe", "pipe"], ...(options.cwd ? { cwd: options.cwd } : {}) },
+          rpc
+            ? buildRpcChildArgs(agent, attemptModel, options.thinking, extensionArgs)
+            : buildChildArgs(agent, task, attemptModel, options.thinking, extensionArgs),
+          {
+            stdio: rpc ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
+            ...(options.cwd ? { cwd: options.cwd } : {}),
+          },
         );
       } catch (error) {
         // Same shape as the async spawn failure, so the caller sees one kind.
@@ -871,6 +943,34 @@ export function runChild(
         return;
       }
       currentChild = child;
+      // rpc: the task is the first command. An EPIPE here only means the
+      // child died on startup; the close/error path reports that.
+      let wrapUpSent = false;
+      let abandoned = false;
+      let shutdownStarted = false;
+      let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+      const stdin = child.stdin;
+      if (rpc && !stdin) {
+        // Fail fast and explicitly: without the command channel the prompt never
+        // arrives, and the run would otherwise die on the idle watchdog as a
+        // "stall" — the wrong diagnosis for a spawn wiring fault.
+        abandoned = true;
+        child.kill("SIGKILL");
+        const error = new Error(`Subagent "${agent.name}" could not start: rpc transport requires a piped stdin`);
+        withAccounting(error);
+        if (adopted) {
+          if (completionSettled) return;
+          completionSettled = true;
+          completionReject(error);
+          return;
+        }
+        settle(() => rejectWith(error));
+        return;
+      }
+      if (rpc && stdin) {
+        stdin.on("error", () => {});
+        stdin.write(`${JSON.stringify({ id: "prompt", type: "prompt", message: task })}\n`);
+      }
       let stdoutBuf = "";
       let stderrBuf = "";
       let lastText = "";
@@ -900,6 +1000,9 @@ export function runChild(
       };
 
       const handleLine = (line: string) => {
+        // An abandoned attempt (refused prompt, no stdin) may still have lines
+        // in flight; they must not touch the shared progress or settle the run.
+        if (abandoned) return;
         const trimmed = line.trim();
         if (!trimmed) return;
         try {
@@ -907,15 +1010,79 @@ export function runChild(
             type?: string;
             toolCallId?: string;
             toolName?: string;
+            command?: string;
+            success?: boolean;
+            error?: string;
             assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string; content?: unknown };
             message?: { role?: string; usage?: unknown; content?: unknown };
           };
+          // rpc: pi refused the prompt outright (an id a provider checks) —
+          // the structured counterpart of the exit path's model-resolution
+          // failure, with the cause in hand. The child is alive and idle, so
+          // it is killed and its close ignored before the fallback respawn.
+          if (rpc && event.type === "response" && event.command === "prompt" && event.success === false) {
+            abandoned = true;
+            child.kill("SIGKILL");
+            cleanup(); // the abandoned attempt's timers must not outlive it
+            const cause = event.error ?? "prompt refused";
+            const retry =
+              allowRetry &&
+              !signal?.aborted &&
+              options.fallbackModel !== undefined &&
+              options.fallbackModel !== firstModel &&
+              // Both pi wordings: `Model "id" not found` (stderr-style) and
+              // `Model not found: id` (rpc error). Anything else "not found" —
+              // a tool, an extension — is not a model problem to respawn past.
+              MODEL_NOT_FOUND_RPC_RE.test(cause);
+            if (retry) {
+              fallbackNote = `[model fallback: "${firstModel ?? "the requested model"}" is unavailable in the child — ran on ${options.fallbackModel ?? "pi's default model"}]\n`;
+              attempts++;
+              startAttempt(options.fallbackModel, false);
+              return;
+            }
+            const error = new Error(`Subagent "${agent.name}" could not start: ${cause}`);
+            withAccounting(error);
+            if (adopted) {
+              if (completionSettled) return;
+              completionSettled = true;
+              completionReject(error);
+              return;
+            }
+            settle(() => rejectWith(error));
+            return;
+          }
+          // rpc: pi outlives its run. `agent_settled` says it will not continue
+          // on its own; close stdin for an orderly shutdown and give it a
+          // short grace before forcing it — the close handler then finishes
+          // the run exactly as in print mode.
+          if (rpc && event.type === "agent_settled" && !shutdownStarted) {
+            shutdownStarted = true;
+            child.stdin?.end();
+            shutdownTimer = setTimeout(() => {
+              child.kill("SIGTERM");
+              shutdownTimer = setTimeout(() => child.kill("SIGKILL"), RPC_SHUTDOWN_GRACE_MS);
+              shutdownTimer.unref?.();
+            }, RPC_SHUTDOWN_GRACE_MS);
+            shutdownTimer.unref?.();
+          }
           if (event.type === "tool_execution_start") {
             const callId = event.toolCallId ?? "";
             openToolRuns.add(callId);
             toolNames.set(callId, event.toolName ?? "tool");
             progress.toolCalls++;
             progress.activeTools = [...toolNames.values()];
+            // Wrap-up before the kill: once the budget is spent, tell the child
+            // to report what it has. pi delivers the steer at the next turn
+            // boundary as a user message — a far stronger stop than a
+            // system-prompt rule — and the hard cap behind it catches a child
+            // that keeps calling tools anyway.
+            if (rpc && !wrapUpSent && wrapUpAt > 0 && progress.toolCalls >= wrapUpAt) {
+              wrapUpSent = true;
+              wrappedUpAt = wrapUpAt;
+              child.stdin?.write(
+                `${JSON.stringify({ type: "steer", message: options.wrapUpMessage ?? DEFAULT_WRAP_UP_MESSAGE })}\n`,
+              );
+            }
             // Past the budget the child is exploring, not working: kill on the
             // first call over the cap so the lens fails in seconds, not minutes.
             if (maxToolCalls > 0 && progress.toolCalls > maxToolCalls) capToolCalls();
@@ -1111,6 +1278,7 @@ export function runChild(
         clearTimeout(timeout);
         clearInterval(watchdog);
         clearTimeout(adoptTimer);
+        clearTimeout(shutdownTimer);
       };
 
       // Shared exit handling for the outer promise and an adopted child's
@@ -1146,6 +1314,7 @@ export function runChild(
       };
 
       child.on("close", (code) => {
+        if (abandoned) return;
         cleanup();
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
         // Model-resolution failure: the child died before any inference —
@@ -1189,6 +1358,7 @@ export function runChild(
         });
       });
       child.on("error", (error) => {
+        if (abandoned) return;
         cleanup();
         // The run leaves the retryable state here too — detach like the
         // close path so a spawn failure can't leak the closure onto the

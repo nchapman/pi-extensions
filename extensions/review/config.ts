@@ -83,14 +83,21 @@ export interface ReviewConfig {
    * detector). Tool executions are exempt (see RunChildOptions.idleTimeoutMs).
    * 0 disables the watchdog. */
   idleTimeoutMs: number;
-  /** Kill a finder or verifier child that starts more than this many tool
-   * calls — the budget backstop for an agent that explores without
-   * converging. The evidence rules ask it to trace callers and guards, and a
-   * child running without thinking never decides it has enough (measured: 87%
-   * of one such finder's calls walked a host package's dist tree at 1.6s per
-   * cached turn until the 20-minute hard timeout — on every review from the
-   * moment thinking-off went genuine, across four repos). With thinking on,
-   * healthy finders finish in a few dozen calls. 0 disables. */
+  /** Tool-call budget per child: the count at which a finder or verifier is
+   * steered to wrap up — stop exploring, report what it has established —
+   * instead of being killed and lost. The steer (a user message at its next
+   * turn boundary) restates the output contract and says to omit what it
+   * could not confirm, so a wrapped-up finder yields only confirmed findings
+   * and a wrapped-up verifier leaves the rest disclosed as unverified. The
+   * kill stays behind it as a fail-safe at `toolCallHardCap` of this (1.6×,
+   * at least +10): a child that ignores the steer still fails in seconds,
+   * not minutes. The evidence rules ask a child to trace callers and guards,
+   * and one running without thinking never decides it has enough (measured:
+   * 87% of one such finder's calls walked a host package's dist tree at 1.6s
+   * per cached turn until the 20-minute hard timeout — on every review from
+   * the moment thinking-off went genuine, across four repos). With thinking
+   * on, healthy finders finish in a few dozen calls. 0 disables both the
+   * wrap-up and the kill (children then run on the print transport). */
   maxToolCalls: number;
   /** Char budget for attaching changed files' current contents to finder
    * tasks — collapses the re-read round trips that dominate child wall time

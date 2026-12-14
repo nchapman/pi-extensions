@@ -128,10 +128,15 @@ export interface DiffSection {
   text: string;
 }
 
-/** Cap a single child task argument in UTF-8 bytes. Linux MAX_ARG_STRLEN is
- * 131,072 bytes per execve argument; the task (prompt + diff + guidelines)
- * travels as one argument, so anything larger fails to spawn with E2BIG. The
- * cap leaves headroom and is the hard guarantee; chunkChars is the soft one. */
+/** Cap a single child task in UTF-8 bytes. On the print transport the task
+ *  (prompt + diff + guidelines) travels as one argv argument and Linux
+ *  MAX_ARG_STRLEN is 131,072 bytes per execve argument — anything larger
+ *  fails to spawn with E2BIG — so this is the hard guarantee under that
+ *  limit and chunkChars the soft one. Review children run on the rpc
+ *  transport (task on stdin), where argv no longer binds; the envelope stays
+ *  as the budget regardless, so chunking does not depend on the transport
+ *  and a review with the tool-call budget disabled (`PI_REVIEW_MAX_TOOL_CALLS=0`,
+ *  print) still spawns. */
 export const TASK_MAX_BYTES = 120_000;
 
 /** Byte-wise character-aligned cut of a single line (surrogate pairs and

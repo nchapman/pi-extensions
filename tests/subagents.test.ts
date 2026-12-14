@@ -57,7 +57,9 @@ import {
   type ChildLike,
   type ChildRun,
   type ChildStats,
+  type ChildStdin,
   type ChildUsage,
+  DEFAULT_WRAP_UP_MESSAGE,
   type SpawnFn,
 } from "../extensions/subagents";
 import { registerSuperbashExtension } from "../extensions/superbash";
@@ -115,6 +117,10 @@ interface FakeChild extends EventEmitter {
   stdout: EventEmitter;
   stderr: EventEmitter;
   killed: boolean;
+  /** Signals sent to kill(), in order. */
+  killSignals: string[];
+  /** The rpc command channel: every JSON command the runner wrote, parsed. */
+  stdin: ChildStdin & { commands: Array<{ type?: string; message?: string }>; ended: boolean };
   stdoutEmit: (chunk: string) => void;
   stderrEmit: (chunk: string) => void;
   close: (code: number | null) => void;
@@ -127,18 +133,42 @@ function fakeChild(): FakeChild {
   const stdout = new EventEmitter();
   const stderr = new EventEmitter();
   child.killed = false;
+  child.killSignals = [];
   child.stdout = stdout;
   child.stderr = stderr;
+  let buffer = "";
+  child.stdin = {
+    commands: [],
+    ended: false,
+    write(chunk: string) {
+      buffer += chunk;
+      let nl: number;
+      while ((nl = buffer.indexOf("\n")) >= 0) {
+        child.stdin.commands.push(JSON.parse(buffer.slice(0, nl)));
+        buffer = buffer.slice(nl + 1);
+      }
+      return true;
+    },
+    end() {
+      child.stdin.ended = true;
+    },
+    on() {},
+  };
   child.stdoutEmit = (chunk: string) => stdout.emit("data", Buffer.from(chunk));
   child.stderrEmit = (chunk: string) => stderr.emit("data", Buffer.from(chunk));
   child.close = (code: number | null) => child.emit("close", code);
   child.fail = (error: Error) => child.emit("error", error);
-  child.kill = () => {
+  child.kill = (signal?: string) => {
     child.killed = true;
+    child.killSignals.push(signal ?? "");
     setImmediate(() => child.close(null));
   };
   return child;
 }
+
+const settledLine = () => `${JSON.stringify({ type: "agent_settled", aborted: false })}\n`;
+const refusalLine = (error: string) =>
+  `${JSON.stringify({ type: "response", id: "prompt", command: "prompt", success: false, error })}\n`;
 
 describe("splitFrontmatter", () => {
   it("parses scalars and body", () => {
@@ -997,6 +1027,212 @@ describe("runChild", () => {
     expect(r.text).toBe("done");
     expect(child.killed).toBe(false);
     expect(r.stats.toolCalls).toBe(2);
+  });
+
+  it("rpc: the task is a prompt command on stdin; agent_settled closes stdin and the exit finishes the run", async () => {
+    const child = fakeChild();
+    const spawns: Array<{ args: string[]; stdio: string[] }> = [];
+    const promise = runChild(
+      AGENT,
+      "a task too large for argv",
+      "yeti/qwen4-35b-a3b",
+      { timeoutMs: 5000, transport: "rpc" },
+      (_c, args, options) => {
+        spawns.push({ args, stdio: [...options.stdio] });
+        return child;
+      },
+    );
+    // No -p and no trailing `-- task`: the argv limit no longer bounds the task.
+    expect(spawns[0].stdio).toEqual(["pipe", "pipe", "pipe"]);
+    expect(spawns[0].args.slice(0, 2)).toEqual(["--mode", "rpc"]);
+    expect(spawns[0].args).not.toContain("-p");
+    expect(spawns[0].args).not.toContain("a task too large for argv");
+    expect(spawns[0].args[spawns[0].args.indexOf("--model") + 1]).toBe("yeti/qwen4-35b-a3b");
+    // The task is the first command; everything else about the child is the same.
+    expect(child.stdin.commands).toEqual([{ id: "prompt", type: "prompt", message: "a task too large for argv" }]);
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.stdoutEmit(settledLine());
+    await new Promise((r) => setImmediate(r));
+    expect(child.stdin.ended).toBe(true);
+    expect(child.killed).toBe(false);
+    child.close(0);
+    const r = await promise;
+    expect(r.text).toBe("done");
+  });
+
+  it("rpc: a child that does not exit after agent_settled is signaled, then forced", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = fakeChild();
+      child.kill = (signal?: string) => {
+        child.killSignals.push(signal ?? "");
+      };
+      const promise = runChild(AGENT, "task", undefined, { timeoutMs: 60_000, transport: "rpc" }, () => child);
+      child.stdoutEmit(settledLine());
+      expect(child.stdin.ended).toBe(true);
+      vi.advanceTimersByTime(4999);
+      expect(child.killSignals).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(child.killSignals).toEqual(["SIGTERM"]);
+      vi.advanceTimersByTime(5000);
+      expect(child.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+      child.close(0);
+      expect((await promise).text).toBe("(no output)");
+      // The exit disarmed the grace timers: nothing is signaled afterwards.
+      vi.advanceTimersByTime(60_000);
+      expect(child.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rpc: a child spawned without a piped stdin fails fast instead of stalling", async () => {
+    const bare = fakeChild();
+    delete (bare as { stdin?: unknown }).stdin; // a spawn that did not pipe stdin
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 60_000, transport: "rpc" }, () => bare);
+    await expect(promise).rejects.toThrow('Subagent "reviewer" could not start: rpc transport requires a piped stdin');
+    expect(bare.killed).toBe(true);
+  });
+
+  it("steers the child to wrap up once it reaches wrapUpAt, and the run completes normally", async () => {
+    const child = fakeChild();
+    const spawns: string[][] = [];
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 5000, maxToolCalls: 5, wrapUpAt: 2, wrapUpMessage: "stop and report" },
+      (_c, args) => {
+        spawns.push(args);
+        return child;
+      },
+    );
+    // wrapUpAt selects the rpc transport on its own.
+    expect(spawns[0].slice(0, 2)).toEqual(["--mode", "rpc"]);
+    expect(child.stdin.commands).toEqual([{ id: "prompt", type: "prompt", message: "task" }]);
+    child.stdoutEmit(`${toolStartLine("a")}\n`);
+    child.stdoutEmit(`${toolEndLine("a")}\n`);
+    expect(child.stdin.commands).toHaveLength(1); // under the threshold: no steer
+    child.stdoutEmit(`${toolStartLine("b")}\n`); // the threshold
+    expect(child.stdin.commands[1]).toEqual({ type: "steer", message: "stop and report" });
+    child.stdoutEmit(`${toolEndLine("b")}\n`);
+    child.stdoutEmit(`${toolStartLine("c")}\n`); // past the threshold, under the hard cap: no second steer
+    child.stdoutEmit(`${toolEndLine("c")}\n`);
+    expect(child.stdin.commands).toHaveLength(2);
+    expect(child.killed).toBe(false);
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.stdoutEmit(settledLine());
+    child.close(0);
+    const r = await promise;
+    expect(r.text).toBe("done");
+    // The row can say the child was steered, and when.
+    expect(r.stats).toMatchObject({ toolCalls: 3, wrappedUpAt: 2 });
+  });
+
+  it("wrap-up steers with the general stop-and-report text by default, and 0 disables steering", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpAt: 1 }, () => child);
+    child.stdoutEmit(`${toolStartLine("a")}\n`);
+    expect(child.stdin.commands[1]).toEqual({ type: "steer", message: DEFAULT_WRAP_UP_MESSAGE });
+    child.stdoutEmit(`${toolEndLine("a")}\n`);
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    expect((await promise).stats.wrappedUpAt).toBe(1);
+
+    const plain = fakeChild();
+    const spawns: string[][] = [];
+    const p2 = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpAt: 0 }, (_c, args) => {
+      spawns.push(args);
+      return plain;
+    });
+    // print transport: the task rides in argv and nothing is written to stdin.
+    expect(spawns[0][0]).toBe("-p");
+    expect(plain.stdin.commands).toEqual([]);
+    plain.stdoutEmit(`${toolStartLine("a")}\n`);
+    plain.stdoutEmit(`${toolEndLine("a")}\n`);
+    plain.stdoutEmit(`${jsonLine("done")}\n`);
+    plain.close(0);
+    const r2 = await p2;
+    expect(r2.stats.wrappedUpAt).toBeUndefined();
+    expect("wrappedUpAt" in r2.stats).toBe(false);
+  });
+
+  it("rpc: a refused prompt kills the child and fails the run with pi's error, falling back when the model is not found", async () => {
+    vi.useFakeTimers();
+    try {
+      const kids: FakeChild[] = [];
+      const spawns: string[][] = [];
+      const spawn = ((_c: string, args: string[], _o: unknown) => {
+        spawns.push(args);
+        kids.push(fakeChild());
+        return kids[kids.length - 1];
+      }) as unknown as SpawnFn;
+      const promise = runChild(
+        AGENT,
+        "task",
+        "yeti/nope",
+        { timeoutMs: 5000, transport: "rpc", fallbackModel: "yeti/backup" },
+        spawn,
+      );
+      // pi answers the prompt with a structured failure and stays alive, idle.
+      kids[0].stdoutEmit(refusalLine("Model not found: yeti/nope"));
+      expect(kids[0].killSignals).toEqual(["SIGKILL"]);
+      // The respawn is immediate; the abandoned child's close is ignored.
+      expect(kids).toHaveLength(2);
+      expect(spawns[1][spawns[1].indexOf("--model") + 1]).toBe("yeti/backup");
+      expect(kids[1].stdin.commands[0]).toMatchObject({ type: "prompt", message: "task" });
+      kids[0].close(null);
+      kids[1].stdoutEmit(`${jsonLine("done on backup")}\n`);
+      kids[1].stdoutEmit(settledLine());
+      kids[1].close(0);
+      const r = await promise;
+      expect(r.text.startsWith('[model fallback: "yeti/nope" is unavailable')).toBe(true);
+      expect(r.text.endsWith("done on backup")).toBe(true);
+      expect(r.stats).toMatchObject({ model: "yeti/backup", attempts: 2 });
+      // The abandoned attempt's hard timeout was disarmed with it.
+      vi.advanceTimersByTime(60_000);
+      expect(kids[0].killSignals).toEqual(["SIGKILL"]);
+      expect(kids[1].killSignals).toEqual([]);
+
+      // Without a fallback the refusal itself is the error — no retry onto pi's
+      // default model.
+      const p2 = runChild(AGENT, "task", "yeti/nope", { timeoutMs: 5000, transport: "rpc" }, spawn);
+      kids[2].stdoutEmit(refusalLine("Model not found: yeti/nope"));
+      await expect(p2).rejects.toThrow('Subagent "reviewer" could not start: Model not found: yeti/nope');
+      expect(kids).toHaveLength(3);
+      const refusal = (await p2.catch((e: unknown) => e)) as Error & { stats: ChildStats };
+      expect(refusal.stats.model).toBe("yeti/nope");
+
+      // A refusal that is not about the model is never retried, fallback or not.
+      const p3 = runChild(
+        AGENT,
+        "task",
+        "yeti/real",
+        { timeoutMs: 5000, transport: "rpc", fallbackModel: "yeti/backup" },
+        spawn,
+      );
+      kids[3].stdoutEmit(refusalLine('Extension "x" not found'));
+      await expect(p3).rejects.toThrow('Subagent "reviewer" could not start: Extension "x" not found');
+      expect(kids).toHaveLength(4);
+
+      // And the other pi wording for a missing model does retry.
+      const p4 = runChild(
+        AGENT,
+        "task",
+        "yeti/gone",
+        { timeoutMs: 5000, transport: "rpc", fallbackModel: "yeti/backup" },
+        spawn,
+      );
+      kids[4].stdoutEmit(refusalLine('Model "yeti/gone" not found. Use --list-models'));
+      expect(kids).toHaveLength(6);
+      expect(spawns[spawns.length - 1][spawns[spawns.length - 1].indexOf("--model") + 1]).toBe("yeti/backup");
+      kids[4].close(null);
+      kids[5].stdoutEmit(`${jsonLine("done")}\n`);
+      kids[5].close(0);
+      expect((await p4).text.endsWith("done")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("tool-call budget: 0 disables the cap", async () => {
@@ -2316,7 +2552,7 @@ describe("registerSubagentTools", () => {
   }
 
   function spawnReturning(lines: string[], calls: string[][]) {
-    return (command: string, args: string[], _options: { stdio: ["ignore", "pipe", "pipe"] }): ChildLike => {
+    return (command: string, args: string[], _options: { stdio: string[] }): ChildLike => {
       calls.push([command, ...args]);
       const child = fakeChild();
       setImmediate(() => {

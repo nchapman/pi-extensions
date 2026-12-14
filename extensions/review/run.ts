@@ -167,6 +167,8 @@ export interface ChildRunStat {
   toolCalls: number;
   /** The thinking signal — see ChildStats.thinkingChars. */
   thinkingChars: number;
+  /** Tool-call count at which the child was steered to wrap up, when it was. */
+  wrappedUpAt?: number;
 }
 
 /** Counters for a child whose stats never arrived (a non-child error on the
@@ -232,7 +234,8 @@ export function renderChildRuns(runs: ChildRunStat[]): string[] {
     const tokens = r.usage ? formatCount(r.usage.totalTokens) : "—";
     const outcome = r.status === "ok" ? "ok" : failureKind(r.error ?? "");
     const retried = r.attempts > 1 ? ` (×${r.attempts})` : "";
-    return `| ${r.role} ${r.label} | ${r.model} | ${r.toolCalls} | ${r.turns} | ${Math.round(r.durationMs / 1000)}s | ${tokens} | ${formatCount(r.thinkingChars)} | ${outcome}${retried} |`;
+    const wrapped = r.wrappedUpAt !== undefined ? `, wrapped at ${r.wrappedUpAt}` : "";
+    return `| ${r.role} ${r.label} | ${r.model} | ${r.toolCalls} | ${r.turns} | ${Math.round(r.durationMs / 1000)}s | ${tokens} | ${formatCount(r.thinkingChars)} | ${outcome}${retried}${wrapped} |`;
   });
   return [
     "## Child runs",
@@ -720,6 +723,27 @@ export function verifierToolCallCap(maxToolCalls: number, candidateCount: number
   if (maxToolCalls <= 0) return 0;
   return Math.max(maxToolCalls, candidateCount * VERIFY_CALLS_PER_CANDIDATE);
 }
+
+/** The fail-safe behind a wrap-up threshold: the tool-call count at which a
+ *  child is killed and lost. The wrap-up steer lands at the next turn boundary
+ *  and a compliant child needs one more turn to answer; the margin covers a
+ *  few tool-bearing turns from a child that half-ignores it before the kill.
+ *  A tenth above the threshold keeps small budgets usable (5 → 15). 0 (no
+ *  threshold) stays 0. Pure so tests pin the margin. */
+export function toolCallHardCap(wrapUpAt: number): number {
+  if (wrapUpAt <= 0) return 0;
+  return Math.max(wrapUpAt + 10, Math.round(wrapUpAt * 1.6));
+}
+
+/** Steering text once a child has spent its tool-call budget. Restates the
+ *  output contract so the child emits it rather than an apology, and says to
+ *  omit what it did not establish: an unconfirmed finding is noise, an
+ *  unchecked candidate surfaces as unverified (applyVerdicts), and both are
+ *  better than a child killed at the cap with everything lost. */
+const FINDER_WRAP_UP =
+  "Tool-call budget reached. Stop exploring now and do not call any more tools. Write your final answer immediately: the JSON array of findings you have confirmed evidence for so far, in the required format. Omit anything you could not confirm.";
+const VERIFIER_WRAP_UP =
+  "Tool-call budget reached. Stop now and do not call any more tools. Write your final answer immediately: the JSON array of verdicts for the candidates you have checked so far, in the required format. Omit candidates you have not checked.";
 
 /** The changed files a verifier's candidates actually name, in diff order.
  * Scoping the verifier's diff to these (instead of every changed file) keeps
@@ -1252,7 +1276,9 @@ export async function runReview(opts: {
           {
             timeoutMs: config.timeoutMs,
             idleTimeoutMs: config.idleTimeoutMs,
-            maxToolCalls: config.maxToolCalls,
+            maxToolCalls: toolCallHardCap(config.maxToolCalls),
+            wrapUpAt: config.maxToolCalls,
+            wrapUpMessage: FINDER_WRAP_UP,
             signal,
             cwd: repoRoot,
             fallbackModel: plan.fallbackModel,
@@ -1373,7 +1399,9 @@ export async function runReview(opts: {
           {
             timeoutMs: config.timeoutMs,
             idleTimeoutMs: config.idleTimeoutMs,
-            maxToolCalls: verifierToolCallCap(config.maxToolCalls, candidateCount),
+            maxToolCalls: toolCallHardCap(verifierToolCallCap(config.maxToolCalls, candidateCount)),
+            wrapUpAt: verifierToolCallCap(config.maxToolCalls, candidateCount),
+            wrapUpMessage: VERIFIER_WRAP_UP,
             signal,
             cwd: repoRoot,
             fallbackModel: vPlan.fallbackModel,

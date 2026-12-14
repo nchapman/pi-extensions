@@ -45,6 +45,7 @@ import {
   trackedSpawn,
   truncateUtf8Bytes,
   verifierToolCallCap,
+  toolCallHardCap,
   TASK_MAX_BYTES,
   type DiffFile,
   verifyAgent,
@@ -59,7 +60,7 @@ import {
   formatCount,
   renderChildRuns,
 } from "../extensions/review";
-import type { ChildLike, ChildRun, ChildStats, ChildUsage, SpawnFn } from "../extensions/subagents";
+import type { ChildLike, ChildRun, ChildStats, ChildStdin, ChildUsage, SpawnFn } from "../extensions/subagents";
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -119,26 +120,97 @@ const CONFIG = (over: Partial<ReviewConfig> = {}): ReviewConfig => ({
   ...over,
 });
 
+/** Stdin fake for an rpc child: parses the command lines the runner writes
+ *  (prompt, steer) and hands each to `onCommand`. */
+function fakeStdin(onCommand: (cmd: { type?: string; message?: string }) => void): ChildStdin {
+  let buffer = "";
+  return {
+    write(chunk: string) {
+      buffer += chunk;
+      let nl: number;
+      while ((nl = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        try {
+          onCommand(JSON.parse(line));
+        } catch {
+          // not JSON — the runner only writes JSON commands
+        }
+      }
+      return true;
+    },
+    end() {},
+    on() {},
+  };
+}
+
+/** Spawn fake that speaks both review transports. The task is read from argv
+ *  (print) or from the `prompt` command on stdin (rpc, stdio[0] "pipe");
+ *  `make` builds the child once the task is known, and on rpc its events are
+ *  relayed through a shell so `make` stays transport-agnostic. Steers the
+ *  runner sends are collected in `steers`. */
+function spawnRouting(
+  make: (task: string, args: string[]) => ChildLike,
+  opts: { onSpawn?: (args: string[], options: unknown) => void } = {},
+): SpawnFn & { tasks: string[]; steers: string[] } {
+  const tasks: string[] = [];
+  const steers: string[] = [];
+  const fn = ((_command: string, args: string[], options: { stdio: readonly string[] }) => {
+    opts.onSpawn?.(args, options);
+    if (options.stdio[0] !== "pipe") {
+      const task = String(args[args.lastIndexOf("--") + 1] ?? "");
+      tasks.push(task);
+      return make(task, args);
+    }
+    const shell = new EE() as unknown as {
+      stdout: EE;
+      stderr: EE;
+      stdin: ChildStdin;
+      kill: (sig?: string) => void;
+    } & EventEmitter;
+    shell.stdout = new EE();
+    shell.stderr = new EE();
+    shell.kill = () => {};
+    shell.stdin = fakeStdin((cmd) => {
+      if (cmd.type === "steer") {
+        steers.push(String(cmd.message));
+        return;
+      }
+      if (cmd.type !== "prompt") return;
+      const task = String(cmd.message);
+      tasks.push(task);
+      const inner = make(task, args);
+      inner.stdout.on("data", (chunk: Buffer) => shell.stdout.emit("data", chunk));
+      inner.on("close", (code) => shell.emit("close", code));
+      shell.kill = (sig?: string) => inner.kill(sig);
+    });
+    return shell as unknown as ChildLike;
+  }) as unknown as SpawnFn & { tasks: string[]; steers: string[] };
+  fn.tasks = tasks;
+  fn.steers = steers;
+  return fn;
+}
+
 /** Fake pi child that routes by task text: respond(task) -> final message. */
 function fakeSpawn(
   respond: (task: string) => string,
   opts: { failVerify?: boolean } = {},
 ): SpawnFn & { tasks: string[]; systems: string[] } {
-  const tasks: string[] = [];
   const systems: string[] = [];
-  const fn = ((_command: string, args: string[], _options: unknown) => {
-    const dash = args.lastIndexOf("--");
-    const task = dash >= 0 ? String(args[dash + 1]) : "";
-    tasks.push(task);
-    const sp = args.indexOf("--system-prompt");
-    if (sp >= 0) systems.push(String(args[sp + 1]));
-    const isVerify = task.startsWith("# Verify code-review findings");
-    const text = isVerify && opts.failVerify ? "verifier says no" : respond(task);
-    return childWithMessage(text, isVerify && opts.failVerify ? 1 : 0);
-  }) as SpawnFn & { tasks: string[]; systems: string[] };
-  fn.tasks = tasks;
-  fn.systems = systems;
-  return fn;
+  const fn = spawnRouting(
+    (task, _args) => {
+      const isVerify = task.startsWith("# Verify code-review findings");
+      const text = isVerify && opts.failVerify ? "verifier says no" : respond(task);
+      return childWithMessage(text, isVerify && opts.failVerify ? 1 : 0);
+    },
+    {
+      onSpawn: (args) => {
+        const sp = args.indexOf("--system-prompt");
+        if (sp >= 0) systems.push(String(args[sp + 1]));
+      },
+    },
+  );
+  return Object.assign(fn, { systems });
 }
 
 function childWithMessage(text: string, exitCode = 0): ChildLike {
@@ -213,17 +285,12 @@ function spawnWithStalls(
   respond: (task: string) => string,
 ): SpawnFn & { tasks: string[] } {
   const counts = new Map<string, number>();
-  const tasks: string[] = [];
-  const fn = ((_command: string, args: string[], _options: unknown) => {
-    const dash = args.lastIndexOf("--");
-    const task = dash >= 0 ? String(args[dash + 1]) : "";
-    tasks.push(task);
+  const fn = spawnRouting((task) => {
     const attempt = (counts.get(task) ?? 0) + 1;
     counts.set(task, attempt);
     if (shouldStall(task, attempt)) return silentChild();
     return childWithMessage(respond(task));
-  }) as SpawnFn & { tasks: string[] };
-  fn.tasks = tasks;
+  });
   return fn;
 }
 
@@ -323,10 +390,7 @@ describe("attachments", () => {
   it("reports per-finder progress as the wave completes, and failures are named", async () => {
     const notes: Array<{ message: string; level: string }> = [];
     // Security lens exits nonzero: its completion line must say failed, not done.
-    const spawn = ((_c: string, args: string[], _o: unknown) => {
-      const task = String(args[args.lastIndexOf("--") + 1] ?? "");
-      return childWithMessage("[]", task.includes("Code review: Security") ? 1 : 0);
-    }) as SpawnFn;
+    const spawn = spawnRouting((task) => childWithMessage("[]", task.includes("Code review: Security") ? 1 : 0));
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       {
@@ -438,14 +502,13 @@ describe("attachments", () => {
     const runAt = (concurrency: number) => {
       let inFlight = 0;
       let peak = 0;
-      const spawn = ((_c: string, args: string[], _o: unknown) => {
+      const spawn = spawnRouting(() => {
         inFlight++;
         peak = Math.max(peak, inFlight);
         const child = childWithMessage("[]");
-        child.on?.("close", () => inFlight--);
-        void args;
+        child.on("close", () => inFlight--);
         return child;
-      }) as SpawnFn;
+      });
       const git = gitFor([
         { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
         {
@@ -1447,6 +1510,19 @@ describe("verifierToolCallCap", () => {
   });
 });
 
+describe("toolCallHardCap", () => {
+  it("sits 1.6× behind the wrap-up threshold, never less than 10 above it", () => {
+    expect(toolCallHardCap(50)).toBe(80);
+    expect(toolCallHardCap(10)).toBe(20);
+    expect(toolCallHardCap(5)).toBe(15); // small budgets keep a usable margin
+    expect(toolCallHardCap(100)).toBe(160);
+  });
+
+  it("keeps 0 as disabled", () => {
+    expect(toolCallHardCap(0)).toBe(0);
+  });
+});
+
 describe("partitionVerifyShards", () => {
   const file = (p: string): DiffFile => ({ path: p, text: `diff --git a/${p} b/${p}`, chars: 10 });
   it("groups candidates by file and round-robins groups across shards, keeping global indices", () => {
@@ -2191,10 +2267,9 @@ describe("review tool", () => {
   it("reviews another directory via cwd: children run there and the report lands there", async () => {
     const other = mkdtempSync(path.join(tmpdir(), "review-tool-other-"));
     const cwds: Array<string | undefined> = [];
-    const spawn = ((_command: string, _args: string[], options: unknown) => {
-      cwds.push((options as { cwd?: string }).cwd);
-      return childWithMessage("[]");
-    }) as SpawnFn;
+    const spawn = spawnRouting(() => childWithMessage("[]"), {
+      onSpawn: (_args, options) => cwds.push((options as { cwd?: string }).cwd),
+    });
     const tools = registerIn(other, { spawnFn: spawn });
     const result = (await tools
       .get("review")!
@@ -2602,16 +2677,15 @@ describe("runReview", () => {
 
   it("runs finder and verifier children with cwd at the reviewed repo root, not the session cwd", async () => {
     const cwds: Array<string | undefined> = [];
-    const spawn = ((_command: string, args: string[], options: unknown) => {
-      cwds.push((options as { cwd?: string }).cwd);
-      const dash = args.lastIndexOf("--");
-      const task = dash >= 0 ? String(args[dash + 1]) : "";
-      return childWithMessage(
-        task.includes("Correctness and logic")
-          ? '```json\n[{"file":"src/a.ts","line":2,"severity":"important","title":"Bug","detail":"D"}]\n```'
-          : "[]",
-      );
-    }) as SpawnFn;
+    const spawn = spawnRouting(
+      (task) =>
+        childWithMessage(
+          task.includes("Correctness and logic")
+            ? '```json\n[{"file":"src/a.ts","line":2,"severity":"important","title":"Bug","detail":"D"}]\n```'
+            : "[]",
+        ),
+      { onSpawn: (_args, options) => cwds.push((options as { cwd?: string }).cwd) },
+    );
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       {
@@ -3209,7 +3283,7 @@ describe("runReview", () => {
     expect(openResult.findingCount).toBe(1);
   });
 
-  it("kills a finder past its tool-call budget, does not retry it, and discloses the gap", async () => {
+  it("steers a finder to wrap up at its tool-call budget and keeps what it reports", async () => {
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       {
@@ -3218,44 +3292,92 @@ describe("runReview", () => {
       },
       { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
     ]);
-    // The correctness finder keeps opening files (the dependency-walk shape);
-    // the other lenses finish normally.
-    const spawn = (() => {
-      const tasks: string[] = [];
-      const fn = ((_c: string, args: string[], _o: unknown) => {
-        const task = String(args[args.lastIndexOf("--") + 1]);
-        tasks.push(task);
-        if (task.includes("Correctness and logic")) return childWithToolCalls(4);
-        return childWithMessage("[]");
-      }) as SpawnFn & { tasks: string[] };
-      fn.tasks = tasks;
-      return fn;
-    })();
+    // The correctness finder spends its budget and keeps opening files; a
+    // child that obeys the steer reports at that point. The other lenses
+    // finish normally.
+    const argss: string[][] = [];
+    const spawn = spawnRouting(
+      (task) =>
+        task.includes("Correctness and logic")
+          ? childWithToolCalls(
+              12,
+              '```json\n[{"file":"src/a.ts","line":2,"severity":"important","title":"Bug","detail":"D"}]\n```',
+            )
+          : childWithMessage("[]"),
+      { onSpawn: (args) => argss.push(args) },
+    );
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ verify: false, maxToolCalls: 10 }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    // The steer is the finder's own wrap-up contract — stop, report the
+    // confirmed findings only — sent once, at the budget.
+    expect(spawn.steers).toHaveLength(1);
+    expect(spawn.steers[0]).toContain("Stop exploring now and do not call any more tools");
+    expect(spawn.steers[0]).toContain("Omit anything you could not confirm");
+    // Nothing was lost: the lens is covered and its finding kept.
+    expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
+    expect(result.coverage.lensGaps).toEqual([]);
+    const wrapped = result.childRuns.find((c) => c.label === "correctness/0")!;
+    expect(wrapped).toMatchObject({ role: "finder", status: "ok", toolCalls: 12, wrappedUpAt: 10 });
+    expect(result.childRuns.filter((c) => c.wrappedUpAt !== undefined)).toHaveLength(1);
+    expect(result.report).toMatch(
+      /\| finder correctness\/0 \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 \|/,
+    );
+    // Steering needs the rpc transport: the task travels on stdin, not argv.
+    expect(argss).toHaveLength(4);
+    for (const args of argss) {
+      expect(args.slice(0, 2)).toEqual(["--mode", "rpc"]);
+      expect(args).not.toContain("-p");
+      expect(args).not.toContain("--");
+    }
+    expect(spawn.tasks.every((t) => t.length > 0)).toBe(true);
+  });
+
+  it("kills a finder that ignores the wrap-up steer at the fail-safe cap, does not retry it, and discloses the gap", async () => {
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    // The correctness finder keeps opening files past the steer (the
+    // dependency-walk shape); the other lenses finish normally.
+    const spawn = spawnRouting((task) =>
+      task.includes("Correctness and logic") ? childWithToolCalls(60) : childWithMessage("[]"),
+    );
     const notes: string[] = [];
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG({ verify: false, maxToolCalls: 3 }),
+      config: CONFIG({ verify: false, maxToolCalls: 10 }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn, notify: (m: string) => notes.push(m) }) as never,
     });
-    // one attempt only — a cap kill is not a stall, so there is no retry
+    // Steered first (once, at 10), then killed at the fail-safe (1.6× = 20)
+    // on the first call over it; one attempt only — a cap kill is not a stall.
+    expect(spawn.steers).toHaveLength(1);
     expect(spawn.tasks.filter((t) => t.includes("Correctness and logic"))).toHaveLength(1);
-    expect(result.coverage.errors.some((e) => e.includes("tool-call budget (cap 3, made 4"))).toBe(true);
+    expect(result.coverage.errors.some((e) => e.includes("tool-call budget (cap 20, made 21"))).toBe(true);
     expect(result.coverage.lensCoverage[0]).not.toContain("correctness");
     // the agent-facing summary names the missing lens, not just "1 error(s)"
     expect(result.coverage.lensGaps).toEqual(["correctness/0"]);
     expect(summarizeForTool(result)).toContain("lens not covered: correctness/0");
     expect(notes.some((n) => n.includes("stalled"))).toBe(false);
-    // Per-child stats: the capped finder is a row like any other, carrying the
-    // count that tripped the cap. The report tabulates; the summary stays lean.
+    // Per-child stats: the capped finder is a row like any other, carrying
+    // the count that tripped the cap and the steer it ignored. The report
+    // tabulates; the summary stays lean.
     expect(result.childRuns).toHaveLength(4);
     const capped = result.childRuns.find((c) => c.label === "correctness/0")!;
-    expect(capped).toMatchObject({ role: "finder", status: "error", toolCalls: 4, attempts: 1 });
-    expect(capped.error).toContain("tool-call budget (cap 3, made 4");
+    expect(capped).toMatchObject({ role: "finder", status: "error", toolCalls: 21, attempts: 1, wrappedUpAt: 10 });
+    expect(capped.error).toContain("tool-call budget (cap 20, made 21");
     expect(result.childRuns.filter((c) => c.status === "ok")).toHaveLength(3);
     expect(result.report).toContain("## Child runs");
     expect(result.report).toMatch(
-      /\| finder correctness\/0 \| [^|]+ \| 4 \| \d+ \| \d+s \| — \| 0 \| tool-call cap \|/,
+      /\| finder correctness\/0 \| [^|]+ \| 21 \| \d+ \| \d+s \| — \| 0 \| tool-call cap, wrapped at 10 \|/,
     );
     expect(summarizeForTool(result)).not.toContain("Child runs");
   });
@@ -3413,17 +3535,10 @@ describe("runReview", () => {
 
   it("derives coverage from finder outcomes, not the plan", async () => {
     // Security finder dies (exit 1); its lens must not appear as coverage.
-    const spawn = (() => {
-      const tasks: string[] = [];
-      const fn = ((_c: string, args: string[], _o: unknown) => {
-        const task = String(args[args.lastIndexOf("--") + 1]);
-        tasks.push(task);
-        const fail = task.includes("Security");
-        return childWithMessage(fail ? "finder crashed" : "[]", fail ? 1 : 0);
-      }) as SpawnFn & { tasks: string[] };
-      fn.tasks = tasks;
-      return fn;
-    })();
+    const spawn = spawnRouting((task) => {
+      const fail = task.includes("Security");
+      return childWithMessage(fail ? "finder crashed" : "[]", fail ? 1 : 0);
+    });
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       {
@@ -3716,25 +3831,18 @@ describe("runReview", () => {
       .join("\n");
     // Finder cap 3, two candidates → the verifier may make 10 calls. It makes
     // 6 — over the finder cap, under its own — and must finish, not be killed.
-    const spawn = (() => {
-      const tasks: string[] = [];
-      const fn = ((_c: string, args: string[], _o: unknown) => {
-        const task = String(args[args.lastIndexOf("--") + 1]);
-        tasks.push(task);
-        if (task.includes("Correctness and logic"))
-          return childWithMessage(
-            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
-          );
-        if (task.startsWith("# Verify"))
-          return childWithToolCalls(
-            6,
-            '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"},{"id":2,"verdict":"confirmed","reason":"traced b"}]\n```',
-          );
-        return childWithMessage("[]");
-      }) as SpawnFn & { tasks: string[] };
-      fn.tasks = tasks;
-      return fn;
-    })();
+    const spawn = spawnRouting((task) => {
+      if (task.includes("Correctness and logic"))
+        return childWithMessage(
+          '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+        );
+      if (task.startsWith("# Verify"))
+        return childWithToolCalls(
+          6,
+          '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"},{"id":2,"verdict":"confirmed","reason":"traced b"}]\n```',
+        );
+      return childWithMessage("[]");
+    });
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
@@ -3749,6 +3857,54 @@ describe("runReview", () => {
     expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
     expect(result.report).not.toContain("tool-call budget");
     expect(result.report).not.toContain("Verification stage failed");
+  });
+
+  it("steers the verifier to wrap up at its budget; unchecked candidates surface as unverified, not lost", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    // Finder cap 3, two candidates → the verifier's budget is 10. It spends
+    // it re-tracing candidate 1 and, steered, reports that one verdict only.
+    const spawn = spawnRouting((task) => {
+      if (task.includes("Correctness and logic"))
+        return childWithMessage(
+          '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+        );
+      if (task.startsWith("# Verify"))
+        return childWithToolCalls(12, '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```');
+      return childWithMessage("[]");
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ maxToolCalls: 3 }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    // The steer restates the verifier's contract: verdicts for what it
+    // checked, nothing for the rest — which the shortfall note discloses.
+    expect(spawn.steers).toHaveLength(1);
+    expect(spawn.steers[0]).toContain("verdicts for the candidates you have checked so far");
+    expect(spawn.steers[0]).toContain("Omit candidates you have not checked");
+    expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
+    expect(result.coverage.errors).toContain("verifier returned 1 of 2 verdict(s); 1 candidate(s) left unverified");
+    expect(result.report).toMatch(
+      /\| verifier verifier \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 \|/,
+    );
+    expect(result.report).not.toContain("tool-call budget");
   });
 
   it("discloses candidates the verifier returned no verdict for instead of trusting them", async () => {
@@ -3916,24 +4072,17 @@ describe("runReview", () => {
         ].join("\n"),
       )
       .join("\n");
-    const spawn = (() => {
-      const tasks: string[] = [];
-      const fn = ((_c: string, args: string[], _o: unknown) => {
-        const task = String(args[args.lastIndexOf("--") + 1]);
-        tasks.push(task);
-        if (task.includes("Correctness and logic"))
-          return childWithMessage(
-            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
-          );
-        if (task.startsWith("# Verify")) {
-          if (task.includes("b/src/b.ts")) return childWithMessage("verifier crashed", 1);
-          return childWithMessage('```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```');
-        }
-        return childWithMessage("[]");
-      }) as SpawnFn & { tasks: string[] };
-      fn.tasks = tasks;
-      return fn;
-    })();
+    const spawn = spawnRouting((task) => {
+      if (task.includes("Correctness and logic"))
+        return childWithMessage(
+          '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+        );
+      if (task.startsWith("# Verify")) {
+        if (task.includes("b/src/b.ts")) return childWithMessage("verifier crashed", 1);
+        return childWithMessage('```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```');
+      }
+      return childWithMessage("[]");
+    });
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
@@ -3969,25 +4118,18 @@ describe("runReview", () => {
         ].join("\n"),
       )
       .join("\n");
-    const spawn = (() => {
-      const tasks: string[] = [];
-      const fn = ((_c: string, args: string[], _o: unknown) => {
-        const task = String(args[args.lastIndexOf("--") + 1]);
-        tasks.push(task);
-        if (task.includes("Correctness and logic"))
-          return childWithMessage(
-            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
-          );
-        if (task.startsWith("# Verify")) {
-          // shard a exits 0 but emits no parseable verdict array; shard b confirms.
-          if (task.includes("b/src/a.ts")) return childWithMessage("I cannot produce JSON", 0);
-          return childWithMessage('```json\n[{"id":1,"verdict":"confirmed","reason":"traced b"}]\n```');
-        }
-        return childWithMessage("[]");
-      }) as SpawnFn & { tasks: string[] };
-      fn.tasks = tasks;
-      return fn;
-    })();
+    const spawn = spawnRouting((task) => {
+      if (task.includes("Correctness and logic"))
+        return childWithMessage(
+          '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+        );
+      if (task.startsWith("# Verify")) {
+        // shard a exits 0 but emits no parseable verdict array; shard b confirms.
+        if (task.includes("b/src/a.ts")) return childWithMessage("I cannot produce JSON", 0);
+        return childWithMessage('```json\n[{"id":1,"verdict":"confirmed","reason":"traced b"}]\n```');
+      }
+      return childWithMessage("[]");
+    });
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
@@ -4018,21 +4160,14 @@ describe("runReview", () => {
         ].join("\n"),
       )
       .join("\n");
-    const spawn = (() => {
-      const tasks: string[] = [];
-      const fn = ((_c: string, args: string[], _o: unknown) => {
-        const task = String(args[args.lastIndexOf("--") + 1]);
-        tasks.push(task);
-        if (task.includes("Correctness and logic"))
-          return childWithMessage(
-            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
-          );
-        if (task.startsWith("# Verify")) return childWithMessage("verifier crashed", 1);
-        return childWithMessage("[]");
-      }) as SpawnFn & { tasks: string[] };
-      fn.tasks = tasks;
-      return fn;
-    })();
+    const spawn = spawnRouting((task) => {
+      if (task.includes("Correctness and logic"))
+        return childWithMessage(
+          '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+        );
+      if (task.startsWith("# Verify")) return childWithMessage("verifier crashed", 1);
+      return childWithMessage("[]");
+    });
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
