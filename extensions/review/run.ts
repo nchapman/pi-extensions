@@ -169,6 +169,8 @@ export interface ChildRunStat {
   thinkingChars: number;
   /** Tool-call count at which the child was steered to wrap up, when it was. */
   wrappedUpAt?: number;
+  /** Turn at which the child was steered to wrap up, when it was. */
+  wrappedUpTurns?: number;
 }
 
 /** Counters for a child whose stats never arrived (a non-child error on the
@@ -208,6 +210,7 @@ function statFromError(
 /** Short reason for a failed child's row. */
 export function failureKind(message: string): string {
   if (/tool-call budget/.test(message)) return "tool-call cap";
+  if (/turn budget/.test(message)) return "turn cap";
   if (/stalled/.test(message)) return "stalled";
   if (/timed out/.test(message)) return "timeout";
   const exit = /exited with code (-?\d+)/.exec(message);
@@ -234,8 +237,14 @@ export function renderChildRuns(runs: ChildRunStat[]): string[] {
     const tokens = r.usage ? formatCount(r.usage.totalTokens) : "—";
     const outcome = r.status === "ok" ? "ok" : failureKind(r.error ?? "");
     const retried = r.attempts > 1 ? ` (×${r.attempts})` : "";
-    const wrapped = r.wrappedUpAt !== undefined ? `, wrapped at ${r.wrappedUpAt}` : "";
-    return `| ${r.role} ${r.label} | ${r.model} | ${r.toolCalls} | ${r.turns} | ${Math.round(r.durationMs / 1000)}s | ${tokens} | ${formatCount(r.thinkingChars)} | ${outcome}${retried}${wrapped} |`;
+    const wrapped = [
+      r.wrappedUpTurns !== undefined ? `turn ${r.wrappedUpTurns}` : "",
+      r.wrappedUpAt !== undefined ? `${r.wrappedUpAt} calls` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    const wrappedNote = wrapped ? `, wrapped at ${wrapped}` : "";
+    return `| ${r.role} ${r.label} | ${r.model} | ${r.toolCalls} | ${r.turns} | ${Math.round(r.durationMs / 1000)}s | ${tokens} | ${formatCount(r.thinkingChars)} | ${outcome}${retried}${wrappedNote} |`;
   });
   return [
     "## Child runs",
@@ -262,7 +271,7 @@ export interface ReviewResult {
   coverage: { errors: string[]; uncoveredFiles: string[]; lensCoverage: Record<number, string[]>; lensGaps: string[] };
   usage?: ChildUsage;
   findingCount: number;
-  /** Assurance level the review ran at (thorough or fast) — for disclosure. */
+  /** Assurance level the review ran at (full or fast) — for disclosure. */
   mode: ReviewMode;
   /** One record per child that ran — finder or verifier, finished or not. */
   childRuns: ChildRunStat[];
@@ -626,7 +635,7 @@ export function renderReport(opts: {
   if (opts.mode === "fast")
     lines.push(
       "",
-      "> ⚡ Fast mode: correctness + security lenses only, verification skipped — findings are **unverified**, lower assurance than a thorough review.",
+      "> ⚡ Fast mode: correctness + security lenses only, tighter finder budgets, verification skipped — findings are **unverified**, lower assurance than a full review.",
     );
   if (bundle.findings.length === 0) {
     const rejectedNote = bundle.rejected.length
@@ -733,6 +742,14 @@ export function verifierToolCallCap(maxToolCalls: number, candidateCount: number
 export function toolCallHardCap(wrapUpAt: number): number {
   if (wrapUpAt <= 0) return 0;
   return Math.max(wrapUpAt + 10, Math.round(wrapUpAt * 1.6));
+}
+
+/** The fail-safe behind a turn budget. Tighter than the tool-call margin:
+ * turns cannot burst the way batched tool calls can, so a child that has
+ * ignored the steer for four more tool-bearing turns is not going to stop.
+ * 0 stays 0. Pure so tests pin the margin. */
+export function turnHardCap(wrapUpTurns: number): number {
+  return wrapUpTurns <= 0 ? 0 : wrapUpTurns + 4;
 }
 
 /** Steering text once a child has spent its tool-call budget. Restates the
@@ -1024,8 +1041,8 @@ export async function runReview(opts: {
   const startedAt = now();
   // Fast mode trades assurance for speed: shed lenses, skip verification (and
   // the check command whose only consumer is the verifier), read priors but
-  // don't overwrite a thorough snapshot. PI_REVIEW_VERIFY=0 can still disable
-  // verification in thorough mode; it never re-enables it in fast.
+  // don't overwrite a full snapshot. PI_REVIEW_VERIFY=0 can still disable
+  // verification in full mode; it never re-enables it in fast.
   const fast = config.mode === "fast";
   const verifyEnabled = config.verify && !fast;
 
@@ -1158,7 +1175,7 @@ export async function runReview(opts: {
   }
   let checkOutput = "";
   // The check command exists only to feed the verifier; with no verification
-  // stage (fast mode, or thorough with PI_REVIEW_VERIFY=0) its output has no
+  // stage (fast mode, or full with PI_REVIEW_VERIFY=0) its output has no
   // consumer, so skip the run and disclose rather than spend a child on output
   // nobody reads.
   if (config.checkCmd && verifyEnabled) {
@@ -1224,7 +1241,7 @@ export async function runReview(opts: {
   }
 
   // Stage 1: finders.
-  // Thorough runs every lens — the eval showed the four-lens set is the quality
+  // Full runs every lens — the eval showed the four-lens set is the quality
   // floor worth paying for, and finders run in parallel so the marginal lens
   // costs tokens, not wall time. Fast sheds to correctness + security (the two
   // lenses that catch critical/important issues), disclosed as reduced coverage.
@@ -1232,6 +1249,11 @@ export async function runReview(opts: {
   const lensIds = activeLenses.map((l) => l.id);
   const lenses = new Map(activeLenses.map((l) => [l.id, l]));
   const runs = planFinderRuns(chunks.length, lensIds, config.maxChildren);
+  // Finder budgets per mode. Full bounds load (tool calls); fast also bounds
+  // latency (turns — each is a full generation), because a quick pass is only
+  // quick if its children stop early. See ReviewConfig.fastTurns.
+  const finderCalls = fast ? config.fastToolCalls : config.maxToolCalls;
+  const finderTurns = fast ? config.fastTurns : 0;
   // Pre-flight abort check: an already-cancelled review spawns nothing.
   if (signal?.aborted) throw new Error("review aborted");
   deps.notify(
@@ -1276,8 +1298,10 @@ export async function runReview(opts: {
           {
             timeoutMs: config.timeoutMs,
             idleTimeoutMs: config.idleTimeoutMs,
-            maxToolCalls: toolCallHardCap(config.maxToolCalls),
-            wrapUpAt: config.maxToolCalls,
+            maxToolCalls: toolCallHardCap(finderCalls),
+            wrapUpAt: finderCalls,
+            wrapUpTurns: finderTurns,
+            maxTurns: turnHardCap(finderTurns),
             wrapUpMessage: FINDER_WRAP_UP,
             signal,
             cwd: repoRoot,

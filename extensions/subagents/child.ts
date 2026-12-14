@@ -198,6 +198,17 @@ export interface RunChildOptions {
    *  caller with an output contract (a JSON array of findings or verdicts)
    *  restates it so the child emits the contract rather than an apology. */
   wrapUpMessage?: string;
+  /** Turn budget — the latency counterpart of `wrapUpAt`. A child still
+   *  calling tools in its Nth turn is steered (the same single message), so its
+   *  answer lands by turn N+1. Turns are the wall-clock unit — each is a full
+   *  generation — so this is what bounds a child's latency; a turn that calls
+   *  no tools already ends the run on its own. Implies the rpc transport.
+   *  0/undefined disables. */
+  wrapUpTurns?: number;
+  /** Kill the child once it is still calling tools in a turn past this many
+   *  turns — the fail-safe behind `wrapUpTurns`, and not a stall (a retry
+   *  would repeat the walk). 0/undefined disables. */
+  maxTurns?: number;
   onUpdate?: (partial: AgentToolResult) => void;
   signal?: AbortSignal;
   /** Thinking level for the child (off…max). Resolved by the caller from
@@ -239,7 +250,9 @@ export function isStalledError(reason: unknown): boolean {
  * tools past its cap without finishing. Not transient: callers must not retry
  * it the way they retry a stall. */
 export function isToolCapError(reason: unknown): boolean {
-  return reason instanceof Error && (reason as Error & { toolCallCap?: boolean }).toolCallCap === true;
+  if (!(reason instanceof Error)) return false;
+  const e = reason as Error & { toolCallCap?: boolean; turnCap?: boolean };
+  return e.toolCallCap === true || e.turnCap === true;
 }
 
 /**
@@ -568,6 +581,8 @@ export interface ChildStats {
   thinkingChars: number;
   /** Tool-call count at which the child was steered to wrap up, when it was. */
   wrappedUpAt?: number;
+  /** Turn at which the child was steered to wrap up, when it was. */
+  wrappedUpTurns?: number;
   /** Attempts within this run: 1, plus one for a model-resolution fallback
    *  retry (runChild) and one for a stall retry (withStallRetry). */
   attempts: number;
@@ -828,7 +843,9 @@ export function runChild(
   const firstModel = model ?? agent.model;
   // Steering needs the rpc transport; asking for it selects it.
   const wrapUpAt = options.wrapUpAt ?? 0;
-  const rpc = options.transport === "rpc" || wrapUpAt > 0;
+  const wrapUpTurns = options.wrapUpTurns ?? 0;
+  const maxTurns = options.maxTurns ?? 0;
+  const rpc = options.transport === "rpc" || wrapUpAt > 0 || wrapUpTurns > 0;
   // -e pairs are resolved once so every attempt (and the exit-error hint)
   // sees the same set; env folding happened earlier, in effectiveAgent —
   // a definition concern, not a runner concern.
@@ -856,6 +873,7 @@ export function runChild(
     // model that actually ran after a resolution-failure fallback.
     let ranModel: string | undefined;
     let wrappedUpAt: number | undefined;
+    let wrappedUpTurns: number | undefined;
     // Bumped by the model-resolution fallback retry, which respawns inside
     // this one run; withStallRetry adds its own retry on top.
     let attempts = 1;
@@ -869,6 +887,7 @@ export function runChild(
       toolCalls: progress.toolCalls,
       thinkingChars: progress.thinkingChars,
       ...(wrappedUpAt !== undefined ? { wrappedUpAt } : {}),
+      ...(wrappedUpTurns !== undefined ? { wrappedUpTurns } : {}),
     });
     // Failure paths still burned tokens and tool calls: attach both so callers
     // (the batch sum, per-child reports) credit them — the rejection alone
@@ -999,6 +1018,22 @@ export function runChild(
         } else settle(() => rejectWith(error));
       };
 
+      const capTurns = () => {
+        if (settled && !adopted) return;
+        child.kill("SIGKILL");
+        const error = new Error(
+          `Subagent "${agent.name}" exceeded its turn budget (cap ${maxTurns}, made ${progress.turns + 1} turns, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
+        ) as Error & { turnCap: true };
+        error.turnCap = true;
+        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
+        if (adopted) {
+          if (completionSettled) return;
+          completionSettled = true;
+          withAccounting(error);
+          completionReject(error);
+        } else settle(() => rejectWith(error));
+      };
+
       const handleLine = (line: string) => {
         // An abandoned attempt (refused prompt, no stdin) may still have lines
         // in flight; they must not touch the shared progress or settle the run.
@@ -1071,21 +1106,28 @@ export function runChild(
             toolNames.set(callId, event.toolName ?? "tool");
             progress.toolCalls++;
             progress.activeTools = [...toolNames.values()];
-            // Wrap-up before the kill: once the budget is spent, tell the child
-            // to report what it has. pi delivers the steer at the next turn
+            // Turns counts finished assistant messages, so a tool starting now
+            // belongs to the next one.
+            const turn = progress.turns + 1;
+            // Wrap-up before the kill: once a budget is spent, tell the child to
+            // report what it has. pi delivers the steer at the next turn
             // boundary as a user message — a far stronger stop than a
-            // system-prompt rule — and the hard cap behind it catches a child
+            // system-prompt rule — and the hard caps behind it catch a child
             // that keeps calling tools anyway.
-            if (rpc && !wrapUpSent && wrapUpAt > 0 && progress.toolCalls >= wrapUpAt) {
+            const callsSpent = wrapUpAt > 0 && progress.toolCalls >= wrapUpAt;
+            const turnsSpent = wrapUpTurns > 0 && turn >= wrapUpTurns;
+            if (rpc && !wrapUpSent && (callsSpent || turnsSpent)) {
               wrapUpSent = true;
-              wrappedUpAt = wrapUpAt;
+              if (callsSpent) wrappedUpAt = wrapUpAt;
+              if (turnsSpent) wrappedUpTurns = wrapUpTurns;
               child.stdin?.write(
                 `${JSON.stringify({ type: "steer", message: options.wrapUpMessage ?? DEFAULT_WRAP_UP_MESSAGE })}\n`,
               );
             }
-            // Past the budget the child is exploring, not working: kill on the
-            // first call over the cap so the lens fails in seconds, not minutes.
+            // Past a hard cap the child is exploring, not working: kill on the
+            // first call over it so the lens fails in seconds, not minutes.
             if (maxToolCalls > 0 && progress.toolCalls > maxToolCalls) capToolCalls();
+            if (maxTurns > 0 && turn > maxTurns) capTurns();
           } else if (event.type === "tool_execution_end") {
             const callId = event.toolCallId ?? "";
             openToolRuns.delete(callId);

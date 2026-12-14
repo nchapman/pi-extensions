@@ -46,6 +46,7 @@ import {
   truncateUtf8Bytes,
   verifierToolCallCap,
   toolCallHardCap,
+  turnHardCap,
   TASK_MAX_BYTES,
   type DiffFile,
   verifyAgent,
@@ -107,6 +108,8 @@ const CONFIG = (over: Partial<ReviewConfig> = {}): ReviewConfig => ({
   timeoutMs: 60_000,
   idleTimeoutMs: 300_000,
   maxToolCalls: 50,
+  fastToolCalls: 10,
+  fastTurns: 6,
   model: undefined,
   verifyModel: undefined,
   checkCmd: "",
@@ -116,7 +119,7 @@ const CONFIG = (over: Partial<ReviewConfig> = {}): ReviewConfig => ({
   persist: false,
   untrackedMaxBytes: 256 * 1024,
   diffOnly: false,
-  mode: "thorough",
+  mode: "full",
   ...over,
 });
 
@@ -265,6 +268,36 @@ function childWithToolCalls(n: number, finalText?: string): ChildLike {
         isError: false,
       });
       stdout.emit("data", Buffer.from(`${start}\n${end}\n`));
+    }
+    if (finalText !== undefined) {
+      const done = JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: finalText }] },
+      });
+      stdout.emit("data", Buffer.from(`${done}\n`));
+      child.emit("close", 0);
+    }
+  });
+  return child as unknown as ChildLike;
+}
+
+/** A child that runs `n` tool-bearing turns — one call per turn, each closed by
+ *  an assistant message_end — then reports `finalText` and exits 0, or waits
+ *  to be killed. For exercising the turn budget end to end. */
+function childWithTurns(n: number, finalText?: string): ChildLike {
+  const child = new EE() as unknown as { stdout: EE; stderr: EE } & EventEmitter;
+  const stdout = new EE();
+  (child as unknown as { stdout: EE; stderr: EE }).stdout = stdout;
+  (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
+  (child as unknown as { kill: (sig?: string) => void }).kill = () => queueMicrotask(() => child.emit("close", null));
+  queueMicrotask(() => {
+    for (let i = 0; i < n; i++) {
+      const lines = [
+        { type: "tool_execution_start", toolCallId: `c${i}`, toolName: "read", args: { path: "f" } },
+        { type: "tool_execution_end", toolCallId: `c${i}`, toolName: "read", result: { content: [] }, isError: false },
+        { type: "message_end", message: { role: "assistant", content: [] } },
+      ];
+      stdout.emit("data", Buffer.from(`${lines.map((l) => JSON.stringify(l)).join("\n")}\n`));
     }
     if (finalText !== undefined) {
       const done = JSON.stringify({
@@ -663,7 +696,7 @@ describe("parseReviewConfig", () => {
       ],
       coverage: { errors: [], uncoveredFiles: [], lensCoverage: {}, lensGaps: [] },
       findingCount: 2,
-      mode: "thorough" as const,
+      mode: "full" as const,
       childRuns: [],
       startedAt: 0,
       durationMs: 0,
@@ -689,7 +722,7 @@ describe("parseReviewConfig", () => {
         lensCoverage: {},
         lensGaps: ["robustness/0"],
       },
-      mode: "thorough",
+      mode: "full",
     });
     expect(gaps).toContain("No actionable findings.");
     expect(gaps).not.toContain("Triage:");
@@ -711,6 +744,10 @@ describe("parseReviewConfig", () => {
     expect(c.persist).toBe(true);
     expect(c.idleTimeoutMs).toBe(5 * 60_000);
     expect(c.maxToolCalls).toBe(25); // same findings as 50 on half the tokens; a load knob, not a speed knob
+    // Fast mode bounds latency too: a finder still calling tools in its 6th turn
+    // is steered, so it answers by turn 7.
+    expect(c.fastToolCalls).toBe(10);
+    expect(c.fastTurns).toBe(6);
   });
 
   it("accepts valid overrides and clamps invalid ones", () => {
@@ -746,6 +783,10 @@ describe("parseReviewConfig", () => {
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "banana" }).maxToolCalls).toBe(25);
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "999" }).maxToolCalls).toBe(500); // clamped to max
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "" }).maxToolCalls).toBe(25); // blank is unset, not 0
+    expect(parseReviewConfig({ PI_REVIEW_FAST_TOOL_CALLS: "3" }).fastToolCalls).toBe(3);
+    expect(parseReviewConfig({ PI_REVIEW_FAST_TOOL_CALLS: "banana" }).fastToolCalls).toBe(10);
+    expect(parseReviewConfig({ PI_REVIEW_FAST_TURNS: "0" }).fastTurns).toBe(0); // 0 disables the turn budget
+    expect(parseReviewConfig({ PI_REVIEW_FAST_TURNS: "999" }).fastTurns).toBe(200); // clamped to max
     expect(c.model).toBe("ollama/qwen3");
     expect(c.checkCmd).toBe("npm run check");
     expect(c.persist).toBe(false);
@@ -783,23 +824,25 @@ describe("parseReviewConfig", () => {
 });
 
 describe("review mode config", () => {
-  it("defaults to thorough; PI_REVIEW_MODE=fast opts in; invalid/blank fall back", () => {
-    expect(parseReviewConfig({}).mode).toBe("thorough");
+  it("defaults to full; PI_REVIEW_MODE=fast opts in; invalid/blank fall back", () => {
+    expect(parseReviewConfig({}).mode).toBe("full");
     expect(parseReviewConfig({ PI_REVIEW_MODE: "fast" }).mode).toBe("fast");
     expect(parseReviewConfig({ PI_REVIEW_MODE: "FAST" }).mode).toBe("fast");
-    expect(parseReviewConfig({ PI_REVIEW_MODE: "banana" }).mode).toBe("thorough");
-    expect(parseReviewConfig({ PI_REVIEW_MODE: "" }).mode).toBe("thorough");
+    expect(parseReviewConfig({ PI_REVIEW_MODE: "banana" }).mode).toBe("full");
+    expect(parseReviewConfig({ PI_REVIEW_MODE: "" }).mode).toBe("full");
     expect(parseReviewMode("fast")).toBe("fast");
-    expect(parseReviewMode(undefined)).toBe("thorough");
+    expect(parseReviewMode(undefined)).toBe("full");
+    expect(parseReviewMode("thorough")).toBe("full"); // the former name reads as full
   });
 
   it("parses --mode and --fast; rejects invalid or valueless --mode", () => {
     expect(parseReviewArgs("--fast").mode).toBe("fast");
     expect(parseReviewArgs("--mode fast").mode).toBe("fast");
-    expect(parseReviewArgs("--mode=thorough").mode).toBe("thorough");
+    expect(parseReviewArgs("--mode=full").mode).toBe("full");
+    expect(parseReviewArgs("--mode thorough").mode).toBe("full"); // the former name reads as full
     expect(parseReviewArgs("tree --fast").mode).toBe("fast");
     expect(parseReviewArgs("--mode bogus")).toMatchObject({
-      error: expect.stringContaining("--mode must be thorough or fast"),
+      error: expect.stringContaining("--mode must be full or fast"),
     });
     expect(parseReviewArgs("--mode")).toMatchObject({ error: expect.stringContaining("--mode requires a mode") });
   });
@@ -877,29 +920,29 @@ describe("parseReviewArgs", () => {
   });
 
   it("resolves invocation models flag > env knob > inherit", () => {
-    const envCfg = { model: "env-model", mode: "thorough" as const };
+    const envCfg = { model: "env-model", mode: "full" as const };
     expect(resolveInvocation(parseReviewArgs(""), envCfg)).toEqual({
       model: "env-model",
       verifyModel: undefined,
-      mode: "thorough",
+      mode: "full",
     });
     expect(resolveInvocation(parseReviewArgs("--model flag-model"), envCfg)).toEqual({
       model: "flag-model",
       verifyModel: undefined,
-      mode: "thorough",
+      mode: "full",
     });
-    expect(resolveInvocation(parseReviewArgs("--model a --verify-model b"), { mode: "thorough" as const })).toEqual({
+    expect(resolveInvocation(parseReviewArgs("--model a --verify-model b"), { mode: "full" as const })).toEqual({
       model: "a",
       verifyModel: "b",
-      mode: "thorough",
+      mode: "full",
     });
   });
 
-  it("resolves invocation mode flag > env knob > thorough default", () => {
+  it("resolves invocation mode flag > env knob > full default", () => {
     expect(resolveInvocation(parseReviewArgs(""), { mode: "fast" as const }).mode).toBe("fast");
-    expect(resolveInvocation(parseReviewArgs("--fast"), { mode: "thorough" as const }).mode).toBe("fast");
-    expect(resolveInvocation(parseReviewArgs("--mode thorough"), { mode: "fast" as const }).mode).toBe("thorough");
-    expect(resolveInvocation(parseReviewArgs(""), { mode: "thorough" as const }).mode).toBe("thorough");
+    expect(resolveInvocation(parseReviewArgs("--fast"), { mode: "full" as const }).mode).toBe("fast");
+    expect(resolveInvocation(parseReviewArgs("--mode full"), { mode: "fast" as const }).mode).toBe("full");
+    expect(resolveInvocation(parseReviewArgs(""), { mode: "full" as const }).mode).toBe("full");
   });
 });
 
@@ -1523,6 +1566,14 @@ describe("toolCallHardCap", () => {
   });
 });
 
+describe("turnHardCap", () => {
+  it("allows four more tool-bearing turns behind the turn budget, and keeps 0 disabled", () => {
+    expect(turnHardCap(6)).toBe(10);
+    expect(turnHardCap(30)).toBe(34);
+    expect(turnHardCap(0)).toBe(0);
+  });
+});
+
 describe("partitionVerifyShards", () => {
   const file = (p: string): DiffFile => ({ path: p, text: `diff --git a/${p} b/${p}`, chars: 10 });
   it("groups candidates by file and round-robins groups across shards, keeping global indices", () => {
@@ -1841,7 +1892,7 @@ describe("child run stats", () => {
       },
       usage: USAGE,
       findingCount: 0,
-      mode: "thorough" as const,
+      mode: "full" as const,
       childRuns: [{ role: "finder" as const, label: "correctness/0", status: "ok" as const, ...STATS, usage: USAGE }],
       startedAt: Date.UTC(2025, 11, 20, 20, 18, 36),
       durationMs: 1_200_000,
@@ -1855,7 +1906,7 @@ describe("child run stats", () => {
       startedAt: "2025-12-20T20:18:36.000Z",
       durationMs: 1_200_000,
       target: "uncommitted changes",
-      mode: "thorough",
+      mode: "full",
       config,
       findings: 0,
       coverage: result.coverage,
@@ -2218,7 +2269,7 @@ describe("review tool", () => {
       model: null,
     } as never)) as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("mode must be 'thorough' or 'fast'");
+    expect(result.content[0].text).toContain("mode must be 'full' or 'fast'");
   });
 
   it("runs fast mode via the mode param: two lenses, no verify, disclosed", async () => {
@@ -2239,6 +2290,18 @@ describe("review tool", () => {
     expect(stats.children.map((c: { role: string }) => c.role)).toEqual(["finder", "finder"]);
     expect(stats.findings).toBe(1);
     expect(result.content[0].text).not.toContain("stats sidecar");
+  });
+
+  it("reads the mode param 'thorough' as full — its former name", async () => {
+    const { tools, spawn } = register();
+    const result = (await tools.get("review")!.execute("call_old", { mode: "thorough" }, undefined, undefined, {
+      cwd: sandbox,
+      model: null,
+    } as never)) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).not.toContain("Fast mode");
+    expect(spawn.tasks.filter((t) => t.startsWith("# Code review")).length).toBe(4);
+    expect(spawn.tasks.filter((t) => t.startsWith("# Verify"))).toHaveLength(1);
   });
 
   /** Registration pinned to a given repo root: same wiring as register(),
@@ -3324,7 +3387,7 @@ describe("runReview", () => {
     expect(wrapped).toMatchObject({ role: "finder", status: "ok", toolCalls: 12, wrappedUpAt: 10 });
     expect(result.childRuns.filter((c) => c.wrappedUpAt !== undefined)).toHaveLength(1);
     expect(result.report).toMatch(
-      /\| finder correctness\/0 \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 \|/,
+      /\| finder correctness\/0 \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 calls \|/,
     );
     // Steering needs the rpc transport: the task travels on stdin, not argv.
     expect(argss).toHaveLength(4);
@@ -3377,9 +3440,119 @@ describe("runReview", () => {
     expect(result.childRuns.filter((c) => c.status === "ok")).toHaveLength(3);
     expect(result.report).toContain("## Child runs");
     expect(result.report).toMatch(
-      /\| finder correctness\/0 \| [^|]+ \| 21 \| \d+ \| \d+s \| — \| 0 \| tool-call cap, wrapped at 10 \|/,
+      /\| finder correctness\/0 \| [^|]+ \| 21 \| \d+ \| \d+s \| — \| 0 \| tool-call cap, wrapped at 10 calls \|/,
     );
     expect(summarizeForTool(result)).not.toContain("Child runs");
+  });
+
+  describe("mode budgets", () => {
+    const git = () =>
+      gitFor([
+        { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+        {
+          match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+          result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+        },
+        { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+      ]);
+    const finding = '```json\n[{"file":"src/a.ts","line":2,"severity":"important","title":"Bug","detail":"D"}]\n```';
+
+    it("fast mode steers a finder still calling tools in its 6th turn and keeps what it reports", async () => {
+      const spawn = spawnRouting((task) =>
+        task.includes("Correctness and logic") ? childWithTurns(8, finding) : childWithMessage("[]"),
+      );
+      const result = await runReview({
+        cwd: "/repo",
+        config: CONFIG({ mode: "fast" }),
+        target: { kind: "uncommitted" },
+        deps: emptyDeps({ git: git(), spawnFn: spawn }) as never,
+      });
+      // One steer, from the turn budget alone (8 calls is under the call budget).
+      expect(spawn.steers).toHaveLength(1);
+      expect(spawn.steers[0]).toContain("Stop exploring now and do not call any more tools");
+      expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
+      const correctness = result.childRuns.find((c) => c.label === "correctness/0")!;
+      expect(correctness).toMatchObject({ status: "ok", turns: 9, toolCalls: 8, wrappedUpTurns: 6 }); // 9 = 8 exploring + the answer
+      expect(correctness.wrappedUpAt).toBeUndefined();
+      expect(result.report).toMatch(
+        /\| finder correctness\/0 \| [^|]+ \| 8 \| 9 \| \d+s \| — \| 0 \| ok, wrapped at turn 6 \|/,
+      );
+    });
+
+    it("fast mode's call budget is its own: 10 calls steer, 20 kill", async () => {
+      const spawn = spawnRouting((task) =>
+        task.includes("Correctness and logic") ? childWithToolCalls(12, finding) : childWithMessage("[]"),
+      );
+      const result = await runReview({
+        cwd: "/repo",
+        config: CONFIG({ mode: "fast" }),
+        target: { kind: "uncommitted" },
+        deps: emptyDeps({ git: git(), spawnFn: spawn }) as never,
+      });
+      expect(spawn.steers).toHaveLength(1);
+      expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
+      expect(result.childRuns.find((c) => c.label === "correctness/0")).toMatchObject({
+        status: "ok",
+        toolCalls: 12,
+        wrappedUpAt: 10,
+      });
+
+      const ignoring = spawnRouting((task) =>
+        task.includes("Correctness and logic") ? childWithToolCalls(30) : childWithMessage("[]"),
+      );
+      const killed = await runReview({
+        cwd: "/repo",
+        config: CONFIG({ mode: "fast" }),
+        target: { kind: "uncommitted" },
+        deps: emptyDeps({ git: git(), spawnFn: ignoring }) as never,
+      });
+      expect(killed.coverage.errors.some((e) => e.includes("tool-call budget (cap 20, made 21"))).toBe(true);
+    });
+
+    it("fast mode kills a finder still calling tools four turns past its budget, and discloses the gap", async () => {
+      const notes: string[] = [];
+      const spawn = spawnRouting((task) =>
+        task.includes("Correctness and logic") ? childWithTurns(20) : childWithMessage("[]"),
+      );
+      const result = await runReview({
+        cwd: "/repo",
+        config: CONFIG({ mode: "fast" }),
+        target: { kind: "uncommitted" },
+        deps: emptyDeps({ git: git(), spawnFn: spawn, notify: (m: string) => notes.push(m) }) as never,
+      });
+      expect(spawn.steers).toHaveLength(1); // steered first, at turn 6
+      expect(spawn.tasks.filter((t) => t.includes("Correctness and logic"))).toHaveLength(1); // not retried
+      expect(result.coverage.errors.some((e) => e.includes("turn budget (cap 10, made 11 turns"))).toBe(true);
+      expect(result.coverage.lensGaps).toEqual(["correctness/0"]);
+      expect(notes.some((n) => n.includes("stalled"))).toBe(false);
+      expect(result.childRuns.find((c) => c.label === "correctness/0")).toMatchObject({
+        status: "error",
+        turns: 10,
+        toolCalls: 11,
+        wrappedUpTurns: 6,
+      });
+      expect(result.report).toMatch(
+        /\| finder correctness\/0 \| [^|]+ \| 11 \| 10 \| \d+s \| — \| 0 \| turn cap, wrapped at turn 6 \|/,
+      );
+    });
+
+    it("full mode has no turn budget: a 12-turn finder under the call budget runs untouched", async () => {
+      const spawn = spawnRouting((task) =>
+        task.includes("Correctness and logic") ? childWithTurns(12, finding) : childWithMessage("[]"),
+      );
+      const result = await runReview({
+        cwd: "/repo",
+        config: CONFIG({ verify: false }),
+        target: { kind: "uncommitted" },
+        deps: emptyDeps({ git: git(), spawnFn: spawn }) as never,
+      });
+      expect(spawn.steers).toEqual([]);
+      expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
+      const correctness = result.childRuns.find((c) => c.label === "correctness/0")!;
+      expect(correctness).toMatchObject({ status: "ok", turns: 13, toolCalls: 12 });
+      expect(correctness.wrappedUpTurns).toBeUndefined();
+      expect(result.report).toMatch(/\| finder correctness\/0 \| [^|]+ \| 12 \| 13 \| \d+s \| — \| 0 \| ok \|/);
+    });
   });
 
   it("detects a stalled finder early, retries it, and keeps full coverage", async () => {
@@ -3637,7 +3810,7 @@ describe("runReview", () => {
     expect(seen[0]).toContain("typecheck: 2 errors");
   });
 
-  it("skips the check command when verification is off (thorough) and discloses it", async () => {
+  it("skips the check command when verification is off (full) and discloses it", async () => {
     let shellCalls = 0;
     const spawn = fakeSpawn((task) =>
       task.includes("Correctness and logic")
@@ -3902,7 +4075,7 @@ describe("runReview", () => {
     expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
     expect(result.coverage.errors).toContain("verifier returned 1 of 2 verdict(s); 1 candidate(s) left unverified");
     expect(result.report).toMatch(
-      /\| verifier verifier \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 \|/,
+      /\| verifier verifier \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 calls \|/,
     );
     expect(result.report).not.toContain("tool-call budget");
   });

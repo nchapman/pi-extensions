@@ -33,21 +33,23 @@ import path from "node:path";
  * suffix means those still override model and level together. */
 export const DEFAULT_REVIEW_MODEL = "yeti/qwen4-35b-a3b";
 
-/** Review assurance level. `thorough` (default) is the full four-lens find →
- * adversarial verify → report pipeline. `fast` trades assurance for speed:
- * correctness + security lenses only, no verification (findings unverified),
- * no check command (its only consumer is the verifier), and priors read but
- * not written so a quick pass never overwrites a thorough snapshot. */
-export type ReviewMode = "thorough" | "fast";
+/** Review assurance level. `full` (default; `thorough` is accepted as its
+ * former name) is the full four-lens find → adversarial verify → report
+ * pipeline. `fast` trades assurance for speed: correctness + security lenses
+ * only, no verification (findings unverified), no check command (its only
+ * consumer is the verifier), tighter finder budgets (see fastToolCalls and
+ * fastTurns), and priors read but not written so a quick pass never
+ * overwrites a full snapshot. */
+export type ReviewMode = "full" | "fast";
 
-/** Parse a mode value; anything but an explicit "fast" is thorough (the
+/** Parse a mode value; anything but an explicit "fast" is full (the
  * fail-open default convention — invalid/blank never throws). */
 export function parseReviewMode(raw: unknown): ReviewMode {
   return String(raw ?? "")
     .trim()
     .toLowerCase() === "fast"
     ? "fast"
-    : "thorough";
+    : "full";
 }
 
 export interface ReviewConfig {
@@ -130,8 +132,19 @@ export interface ReviewConfig {
    * tree the children cannot open — see finderAgent for why that lie
    * silences substantiation-obedient models. */
   diffOnly: boolean;
-  /** Assurance level (thorough default; fast skips verification + sheds lenses). */
+  /** Assurance level (full default; fast skips verification + sheds lenses). */
   mode: ReviewMode;
+  /** fast mode's finder budgets. Tool calls (the load unit): 10 is enough to
+   * read the attached diff's neighbours and trace one or two callers — a
+   * mid-iteration pass wants candidates, not proof, which is the verifier's
+   * job and fast mode does not run. Turns (the latency unit — each is a full
+   * generation): a child still calling tools in its 6th turn is steered, so a
+   * fast finder answers by turn 7 — roughly 35s fixed cost plus 7 turns,
+   * against 15–30 turns for a full-mode finder that explores. 0 disables
+   * either; the fail-safe kills sit behind both (toolCallHardCap,
+   * turnHardCap). */
+  fastToolCalls: number;
+  fastTurns: number;
 }
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
@@ -162,6 +175,8 @@ export function parseReviewConfig(env: NodeJS.ProcessEnv): ReviewConfig {
     timeoutMs: clampInt(env.PI_REVIEW_TIMEOUT_MS, 20 * 60_000, 10_000, 6 * 60 * 60_000),
     idleTimeoutMs,
     maxToolCalls: clampInt(env.PI_REVIEW_MAX_TOOL_CALLS, 25, 0, 500),
+    fastToolCalls: clampInt(env.PI_REVIEW_FAST_TOOL_CALLS, 10, 0, 500),
+    fastTurns: clampInt(env.PI_REVIEW_FAST_TURNS, 6, 0, 200),
     model: env.PI_REVIEW_MODEL?.trim() || DEFAULT_REVIEW_MODEL,
     verifyModel: env.PI_REVIEW_VERIFY_MODEL?.trim() || undefined,
     checkCmd: env.PI_REVIEW_CHECK_CMD?.trim() ?? "",
@@ -218,7 +233,7 @@ const UNCOMMITTED_WORDS = new Set(["tree", "local", "uncommitted", "working"]);
 /** Effective models and mode for one invocation: command-line flag over env
  * knob; when both are unset the model stays undefined and children inherit
  * (session model, else pi's global default), and the mode falls to the config
- * default (thorough). Pure so tests can pin precedence. */
+ * default (full). Pure so tests can pin precedence. */
 export function resolveInvocation(
   parsed: ParsedArgs,
   config: Pick<ReviewConfig, "model" | "verifyModel" | "mode">,
@@ -249,7 +264,8 @@ const isPathToken = (token: string) =>
  * the directory to review instead of the session cwd; `--model=<m>`/`--model
  * <m>` and `--verify-model` override child models (flag form because refs and
  * model names both contain slashes — `origin/main` is a ref, `anthropic/
- * claude-...` a model). `--mode thorough|fast` (or `--fast`) picks the assurance
+ * claude-...` a model). `--mode full|fast` (or `--fast`; `thorough` is the
+ * former name of full) picks the assurance
  * level; an invalid mode value fails loudly.
  */
 export function parseReviewArgs(args: string): ParsedArgs {
@@ -274,7 +290,7 @@ export function parseReviewArgs(args: string): ParsedArgs {
           flag[1] === "--cwd"
             ? "a directory path (e.g. --cwd ~/Code/foo)"
             : flag[1] === "--mode"
-              ? "a mode (thorough or fast)"
+              ? "a mode (full or fast)"
               : "a model name (e.g. --model glm-5.3)";
         error = `${flag[1]} requires ${usage}`;
         break;
@@ -283,11 +299,11 @@ export function parseReviewArgs(args: string): ParsedArgs {
       else if (flag[1] === "--model") model = value;
       else if (flag[1] === "--mode") {
         const m = value.toLowerCase();
-        if (m !== "thorough" && m !== "fast") {
-          error = "--mode must be thorough or fast";
+        if (m !== "full" && m !== "thorough" && m !== "fast") {
+          error = "--mode must be full or fast";
           break;
         }
-        mode = m;
+        mode = m === "fast" ? "fast" : "full";
       } else verifyModel = value;
       continue;
     }

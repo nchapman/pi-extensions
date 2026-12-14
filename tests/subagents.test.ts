@@ -1183,6 +1183,54 @@ describe("runChild", () => {
     expect(r.stats).toMatchObject({ toolCalls: 3, wrappedUpAt: 2 });
   });
 
+  it("steers a child still calling tools in its wrapUpTurns turn, and kills one still calling tools past maxTurns", async () => {
+    const child = fakeChild();
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 5000, wrapUpTurns: 2, maxTurns: 4, wrapUpMessage: "stop" },
+      () => child,
+    );
+    const closeTurn = () =>
+      child.stdoutEmit(`${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [] } })}\n`);
+    const toolTurn = (id: string) => {
+      child.stdoutEmit(`${toolStartLine(id)}\n`);
+      child.stdoutEmit(`${toolEndLine(id)}\n`);
+      closeTurn();
+    };
+    toolTurn("a"); // turn 1: under the budget
+    expect(child.stdin.commands).toHaveLength(1);
+    child.stdoutEmit(`${toolStartLine("b")}\n`); // turn 2: at the budget, still calling tools
+    expect(child.stdin.commands[1]).toEqual({ type: "steer", message: "stop" });
+    child.stdoutEmit(`${toolEndLine("b")}\n`);
+    closeTurn();
+    toolTurn("c"); // turns 3–4: the fail-safe allows four more tool-bearing turns
+    toolTurn("d");
+    expect(child.killed).toBe(false);
+    child.stdoutEmit(`${toolStartLine("e")}\n`); // turn 5: one past the cap
+    const err = (await promise.catch((e: unknown) => e)) as Error & { stats: ChildStats };
+    expect(err.message).toMatch(/exceeded its turn budget \(cap 4, made 5 turns, model pi default\)/);
+    expect(isToolCapError(err)).toBe(true);
+    expect(isStalledError(err)).toBe(false);
+    expect(child.killed).toBe(true);
+    expect(err.stats).toMatchObject({ turns: 4, toolCalls: 5, wrappedUpTurns: 2 });
+    expect(err.stats.wrappedUpAt).toBeUndefined();
+  });
+
+  it("the answer turn — no tools — is never counted against the turn budget", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpTurns: 1, maxTurns: 2 }, () => child);
+    child.stdoutEmit(`${toolStartLine("a")}\n`); // turn 1: at the budget → steered
+    expect(child.stdin.commands[1]?.type).toBe("steer");
+    child.stdoutEmit(`${toolEndLine("a")}\n`);
+    child.stdoutEmit(`${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [] } })}\n`);
+    child.stdoutEmit(`${jsonLine("done")}\n`); // turn 2: the answer, no tools — over the cap, but finishing
+    child.close(0);
+    expect((await promise).text).toBe("done");
+    expect(child.killed).toBe(false);
+  });
+
   it("wrap-up steers with the general stop-and-report text by default, and 0 disables steering", async () => {
     const child = fakeChild();
     const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpAt: 1 }, () => child);
