@@ -3907,6 +3907,50 @@ describe("runReview", () => {
     expect(result.report).not.toContain("tool-call budget");
   });
 
+  it("records a single verifier whose output does not parse as a failed child, like a shard", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    // The verifier exits 0 with prose instead of a verdict array: the run
+    // fails open (findings stay, unverified), and the row must not say "ok".
+    const spawn = spawnRouting((task) => {
+      if (task.includes("Correctness and logic"))
+        return childWithMessage(
+          '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+        );
+      if (task.startsWith("# Verify")) return childWithMessage("I cannot produce JSON");
+      return childWithMessage("[]");
+    });
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
+    expect(result.report).toContain("unverified");
+    expect(result.coverage.errors).toContain("verifier returned unparseable verdicts");
+    const verifier = result.childRuns.find((c) => c.role === "verifier")!;
+    expect(verifier).toMatchObject({ status: "error", error: "verifier returned unparseable verdicts", attempts: 1 });
+    expect(result.report).toMatch(
+      /\| verifier verifier \| [^|]+ \| 0 \| \d+ \| \d+s \| — \| 0 \| verifier returned unparseable verdicts \|/,
+    );
+  });
+
   it("discloses candidates the verifier returned no verdict for instead of trusting them", async () => {
     const diff = ["a", "b"]
       .map((n) =>

@@ -1441,10 +1441,22 @@ export async function runReview(opts: {
         const vTask = await buildVerifyTask(candidates, relevantFiles);
         const run = await runVerifier(vTask, "verifier", candidates.length);
         if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
-        bundle = applyVerdicts(candidates, parseVerdicts(run.text));
+        const verdicts = parseVerdicts(run.text);
+        bundle = applyVerdicts(candidates, verdicts);
         discloseVerdictShortfall(bundle, candidates.length);
         usageParts.push(run.usage);
-        childRuns.push(statFromRun("verifier", "verifier", run));
+        if (verdicts === null) {
+          // The child finished; its output is what failed — fail-open, with the
+          // row and a note saying so, exactly as a shard would.
+          childRuns.push({
+            ...statFromRun("verifier", "verifier", run),
+            status: "error",
+            error: "verifier returned unparseable verdicts",
+          });
+          errors.push("verifier returned unparseable verdicts");
+        } else {
+          childRuns.push(statFromRun("verifier", "verifier", run));
+        }
       } catch (err) {
         const e = err as Error & { usage?: ChildUsage };
         if (signal?.aborted) throw new Error("review aborted");
