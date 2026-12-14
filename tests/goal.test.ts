@@ -75,7 +75,7 @@ import {
 /** Hand-built ChildRun: the judge reads text; stats are runChild's to fill. */
 const RUN = (text: string): ChildRun => ({
   text,
-  stats: { model: "fake", attempts: 1, durationMs: 0, turns: 0, toolCalls: 0 },
+  stats: { model: "fake", attempts: 1, durationMs: 0, turns: 0, toolCalls: 0, thinkingChars: 0 },
 });
 
 const THEME = { fg: (_k: string, s: string) => s, bold: (s: string) => s, dim: (s: string) => s } as never;

@@ -56,7 +56,7 @@ import {
   FINDER_LENSES,
   buildStatsFile,
   failureKind,
-  formatTokens,
+  formatCount,
   renderChildRuns,
 } from "../extensions/review";
 import type { ChildLike, ChildRun, ChildStats, ChildUsage, SpawnFn } from "../extensions/subagents";
@@ -1653,7 +1653,14 @@ describe("prompts", () => {
 });
 
 describe("child run stats", () => {
-  const STATS: ChildStats = { model: "yeti/qwen4-35b-a3b", attempts: 1, durationMs: 205_000, turns: 14, toolCalls: 36 };
+  const STATS: ChildStats = {
+    model: "yeti/qwen4-35b-a3b",
+    attempts: 1,
+    durationMs: 205_000,
+    turns: 14,
+    toolCalls: 36,
+    thinkingChars: 29_000,
+  };
   const USAGE: ChildUsage = {
     input: 1_200_000,
     output: 8_100,
@@ -1677,13 +1684,13 @@ describe("child run stats", () => {
     expect(failureKind("x".repeat(80))).toBe(`${"x".repeat(57)}…`);
   });
 
-  it("formats token counts for the table", () => {
-    expect(formatTokens(1_234_567)).toBe("1.2M");
-    expect(formatTokens(123_456)).toBe("123k");
-    expect(formatTokens(999)).toBe("999");
+  it("formats counts for the table", () => {
+    expect(formatCount(1_234_567)).toBe("1.2M");
+    expect(formatCount(123_456)).toBe("123k");
+    expect(formatCount(999)).toBe("999");
   });
 
-  it("renders one table row per child, with the reasoning split and the retry count", () => {
+  it("renders one table row per child, with thinking chars and the retry count", () => {
     const table = renderChildRuns([
       { role: "finder", label: "correctness/0", status: "ok", ...STATS, usage: USAGE },
       {
@@ -1693,14 +1700,16 @@ describe("child run stats", () => {
         ...STATS,
         attempts: 2,
         model: "yeti/qwen4-35b-a3b:off",
+        thinkingChars: 0, // the Dec 13 signature: a model that can think, not thinking
         error: 'Subagent "review-verifier" exceeded its tool-call budget (cap 25, made 26, model y) without finishing',
       },
     ]).join("\n");
     expect(table).toContain("## Child runs");
-    expect(table).toContain("| finder correctness/0 | yeti/qwen4-35b-a3b | 36 | 14 | 205s | 1.2M | 8k | ok |");
-    // no usage reported → dashes, never a misleading 0
+    expect(table).toContain("| finder correctness/0 | yeti/qwen4-35b-a3b | 36 | 14 | 205s | 1.2M | 29k | ok |");
+    // no usage reported → a dash for tokens, never a misleading 0; thinking is
+    // counted from the stream, so 0 there is a real zero
     expect(table).toContain(
-      "| verifier verifier | yeti/qwen4-35b-a3b:off | 36 | 14 | 205s | — | — | tool-call cap (×2) |",
+      "| verifier verifier | yeti/qwen4-35b-a3b:off | 36 | 14 | 205s | — | 0 | tool-call cap (×2) |",
     );
     expect(renderChildRuns([])).toEqual([]);
   });
@@ -1902,7 +1911,7 @@ describe("trackedSpawn", () => {
 describe("withStallRetry", () => {
   const RUN = (text: string, usage?: ChildUsage): ChildRun => ({
     text,
-    stats: { model: "fake", attempts: 1, durationMs: 0, turns: 0, toolCalls: 0 },
+    stats: { model: "fake", attempts: 1, durationMs: 0, turns: 0, toolCalls: 0, thinkingChars: 0 },
     ...(usage ? { usage } : {}),
   });
   const USAGE_A: ChildUsage = {
@@ -3207,7 +3216,7 @@ describe("runReview", () => {
     expect(result.childRuns.filter((c) => c.status === "ok")).toHaveLength(3);
     expect(result.report).toContain("## Child runs");
     expect(result.report).toMatch(
-      /\| finder correctness\/0 \| [^|]+ \| 4 \| \d+ \| \d+s \| — \| — \| tool-call cap \|/,
+      /\| finder correctness\/0 \| [^|]+ \| 4 \| \d+ \| \d+s \| — \| 0 \| tool-call cap \|/,
     );
     expect(summarizeForTool(result)).not.toContain("Child runs");
   });

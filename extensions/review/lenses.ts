@@ -66,11 +66,12 @@ Start from the diff. Form specific review questions (Where is this called? Is th
  * pipeline (measured ~30k output tokens per finder child dominating its
  * runtime), so intermediate narration and serial tool calls are the cost
  * center. Thinking tokens are generated tokens too — the default model thinks
- * (a healthy turn emitted ~8k reasoning tokens), and that thinking is where
- * it decides it has enough: it is why the default is the template's thinking-
- * on rather than `:off`, whose measured finders never converged. Shared by
- * finder and verifier: the verifier's re-trace is the same kind of agent loop,
- * so it runs under the same discipline. */
+ * (a thinking block on every one of a healthy run's 29 turns), and that
+ * thinking is where it decides it has enough: it is why the default is the
+ * template's thinking-on rather than `:off`, whose measured finders emitted
+ * no thinking and never converged. Shared by finder and verifier: the
+ * verifier's re-trace is the same kind of agent loop, so it runs under the
+ * same discipline. */
 const TURN_ECONOMY_RULES = `## Turn economy
 
 Your generated tokens are the wall-clock cost of this review. In intermediate turns, emit tool calls only — no preamble, no narration of what you are about to check, no summaries of what you just read. Do not re-read anything already in this task — the diff, any attached file contents, or prior tool results. Batch every independent tool call into one turn instead of serializing them. All writing happens once, at the end, in the JSON.`;

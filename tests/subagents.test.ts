@@ -830,7 +830,32 @@ describe("runChild", () => {
     );
     // Stats ride the result: the model asked for (none → pi default), the
     // loop's shape (one turn per assistant message), no retry.
-    expect(r.stats).toMatchObject({ model: "pi default", attempts: 1, turns: 2, toolCalls: 0 });
+    expect(r.stats).toMatchObject({ model: "pi default", attempts: 1, turns: 2, toolCalls: 0, thinkingChars: 0 });
+  });
+
+  it("counts thinking chars from turn_end — the stream's thinking signal, absent from usage", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000 }, () => child);
+    // pi puts thinking blocks on turn_end (the turn's assistant message),
+    // not on message_end; two blocks on one turn, one on the next.
+    const turnEnd = (blocks: Array<{ type: string; thinking?: string; text?: string }>) =>
+      `${JSON.stringify({ type: "turn_end", message: { role: "assistant", content: blocks } })}\n`;
+    child.stdoutEmit(
+      turnEnd([
+        { type: "thinking", thinking: "x".repeat(120) },
+        { type: "thinking", thinking: "y".repeat(30) },
+      ]),
+    );
+    child.stdoutEmit(
+      turnEnd([
+        { type: "thinking", thinking: "z".repeat(50) },
+        { type: "text", text: "done" },
+      ]),
+    );
+    child.close(0);
+    const r = await promise;
+    expect(r.stats.thinkingChars).toBe(200);
+    expect(r.stats.turns).toBe(0); // turn_end alone is not a counted turn
   });
 
   it("stats record the thinking level pinned on the agent file when none is passed", async () => {
@@ -846,7 +871,7 @@ describe("runChild", () => {
       throw new Error("boom");
     }).catch((e: unknown) => e)) as Error & { stats: ChildStats };
     expect(err.message).toBe('Failed to spawn pi for subagent "reviewer": boom');
-    expect(err.stats).toMatchObject({ model: "zai/glm-5.3", attempts: 1, toolCalls: 0 });
+    expect(err.stats).toMatchObject({ model: "zai/glm-5.3", attempts: 1, toolCalls: 0, thinkingChars: 0 });
   });
 
   it("ignores malformed usage payloads", async () => {

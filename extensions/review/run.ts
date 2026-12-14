@@ -146,10 +146,11 @@ export function defaultShell(cwd: string): (command: string) => Promise<string |
 }
 
 /** One review child as it actually ran — the report's per-child row and the
- *  stats sidecar. `usage.reasoning` is the thinking signal: a model that can
- *  think reporting zero reasoning tokens ran with thinking off, the
- *  configuration behind the Dec 13 slowdown (every run pinned at the timeout,
- *  55M–559M tokens) and visible in no artifact at the time. */
+ *  stats sidecar. `thinkingChars` is the thinking signal: zero from a model
+ *  that can think means it ran with thinking off, the configuration behind the
+ *  Dec 13 slowdown (every run pinned at the timeout, 55M–559M tokens) and
+ *  visible in no artifact at the time. Counted from the stream, because the
+ *  yeti gateway reports no reasoning split in usage. */
 export interface ChildRunStat {
   role: "finder" | "verifier";
   /** `lens/chunk` for finders (`correctness/0`); `verifier`, or `i/n` for a verifier shard. */
@@ -164,6 +165,8 @@ export interface ChildRunStat {
   durationMs: number;
   turns: number;
   toolCalls: number;
+  /** The thinking signal — see ChildStats.thinkingChars. */
+  thinkingChars: number;
 }
 
 /** Counters for a child whose stats never arrived (a non-child error on the
@@ -175,6 +178,7 @@ const noStats = (model: string | undefined): ChildStats => ({
   durationMs: 0,
   turns: 0,
   toolCalls: 0,
+  thinkingChars: 0,
 });
 
 function statFromRun(role: ChildRunStat["role"], label: string, run: ChildRun): ChildRunStat {
@@ -210,8 +214,8 @@ export function failureKind(message: string): string {
   return message.length > 60 ? `${message.slice(0, 57)}…` : message;
 }
 
-/** 1234567 → "1.2M", 123456 → "123k", 999 → "999". */
-export function formatTokens(n: number): string {
+/** 1234567 → "1.2M", 123456 → "123k", 999 → "999" — for tokens and for chars. */
+export function formatCount(n: number): string {
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
   if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
   return String(n);
@@ -219,21 +223,21 @@ export function formatTokens(n: number): string {
 
 /** The report's per-child table. On disk only — the agent-facing summary
  *  stays compact — so a row per child costs the reader, not the parent's
- *  context. Reasoning tokens get a column because zero is the signal that the
- *  model was not thinking. */
+ *  context. Thinking chars get a column because zero is the signal that the
+ *  model was not thinking (usage's reasoning split is not shown: on this
+ *  gateway it is always 0, so it would read a healthy run as broken). */
 export function renderChildRuns(runs: ChildRunStat[]): string[] {
   if (runs.length === 0) return [];
   const rows = runs.map((r) => {
-    const tokens = r.usage ? formatTokens(r.usage.totalTokens) : "—";
-    const reasoning = r.usage?.reasoning !== undefined ? formatTokens(r.usage.reasoning) : "—";
+    const tokens = r.usage ? formatCount(r.usage.totalTokens) : "—";
     const outcome = r.status === "ok" ? "ok" : failureKind(r.error ?? "");
     const retried = r.attempts > 1 ? ` (×${r.attempts})` : "";
-    return `| ${r.role} ${r.label} | ${r.model} | ${r.toolCalls} | ${r.turns} | ${Math.round(r.durationMs / 1000)}s | ${tokens} | ${reasoning} | ${outcome}${retried} |`;
+    return `| ${r.role} ${r.label} | ${r.model} | ${r.toolCalls} | ${r.turns} | ${Math.round(r.durationMs / 1000)}s | ${tokens} | ${formatCount(r.thinkingChars)} | ${outcome}${retried} |`;
   });
   return [
     "## Child runs",
     "",
-    "| child | model | calls | turns | time | tokens | reasoning | outcome |",
+    "| child | model | calls | turns | time | tokens | thinking chars | outcome |",
     "|---|---|---|---|---|---|---|---|",
     ...rows,
   ];
@@ -1583,7 +1587,7 @@ export function reviewDeps(cwd: string, overrides?: Partial<ReviewDeps>): Review
 /** The stats sidecar, `<repo>/.pi/review/<callId>.stats.json`, next to the
  *  report: everything the report's prose derives from, machine-readable, so
  *  runs compare across time. The Dec 13 regression (every run pinned at the
- *  timeout, 55M–559M tokens, zero reasoning) took a week of archaeology
+ *  timeout, 55M–559M tokens, no thinking) took a week of archaeology
  *  because no artifact recorded the effective model or a per-child counter.
  *  Written best-effort by the tool handler. */
 export interface ReviewStatsFile {

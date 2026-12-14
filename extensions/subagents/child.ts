@@ -493,14 +493,19 @@ export function buildChildArgs(
  *  loop, how long it took, whether it retried. Attached to every ChildRun and
  *  to every rejection — a capped or stalled child is as accountable as a
  *  finished one — so callers can print per-child lines and persist them. The
- *  thinking signal is `usage.reasoning`: a model that can think reporting zero
- *  reasoning tokens ran with thinking off, the configuration behind the Dec 13
- *  review slowdown and invisible in every artifact at the time. */
+ *  thinking signal is `thinkingChars`, counted from the stream: the yeti
+ *  gateway reports no reasoning split in usage (`usage.reasoning` reads 0
+ *  whether or not the model thought), while thinking blocks ride on every
+ *  turn_end of a thinking run and on none of a thinking-off run. */
 export interface ChildStats {
   /** Model id the last attempt ran on; "pi default" when none was passed. */
   model: string;
   /** Explicit `--thinking` level given to the child, when one was. */
   thinking?: string;
+  /** Characters of thinking blocks the child emitted, summed over turn_end
+   *  events. Zero from a model that can think means thinking was off — the
+   *  configuration behind the Dec 13 review slowdown. */
+  thinkingChars: number;
   /** Attempts within this run: 1, plus one for a model-resolution fallback
    *  retry (runChild) and one for a stall retry (withStallRetry). */
   attempts: number;
@@ -593,6 +598,9 @@ export function formatUsageLine(u: ChildUsage): string {
 export interface SubagentProgress {
   turns: number;
   toolCalls: number;
+  /** Thinking-block characters seen on turn_end events — the stream's own
+   *  evidence that the model is thinking, where usage carries none. */
+  thinkingChars: number;
   activeTools: string[];
   lastText: string;
   lastActivityAt: number;
@@ -601,7 +609,15 @@ export interface SubagentProgress {
 }
 
 export function newProgress(now: number): SubagentProgress {
-  return { turns: 0, toolCalls: 0, activeTools: [], lastText: "", lastActivityAt: now, lastTextAt: now };
+  return {
+    turns: 0,
+    toolCalls: 0,
+    thinkingChars: 0,
+    activeTools: [],
+    lastText: "",
+    lastActivityAt: now,
+    lastTextAt: now,
+  };
 }
 
 const PROGRESS_SNIPPET_MAX = 120;
@@ -785,6 +801,7 @@ export function runChild(
       durationMs: Date.now() - startedAt,
       turns: progress.turns,
       toolCalls: progress.toolCalls,
+      thinkingChars: progress.thinkingChars,
     });
     // Failure paths still burned tokens and tool calls: attach both so callers
     // (the batch sum, per-child reports) credit them — the rejection alone
@@ -954,6 +971,14 @@ export function runChild(
                   details: { agent: agent.name, status: "running" },
                 });
               }
+            }
+          }
+          // Thinking blocks ride on turn_end (the turn's assistant message), not
+          // on message_end in pi's stream — counted here, once per turn.
+          if (event.type === "turn_end" && Array.isArray(event.message?.content)) {
+            for (const block of event.message.content) {
+              const b = block as { type?: string; thinking?: unknown } | null;
+              if (b?.type === "thinking" && typeof b.thinking === "string") progress.thinkingChars += b.thinking.length;
             }
           }
         } catch {
