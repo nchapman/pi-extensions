@@ -597,6 +597,21 @@ const STATE_MAX_BYTES = 1_000_000;
  * named in the skipped note) — the read itself is bounded and cheap. */
 const ATTACH_MAX_BYTES = 4_000_000;
 
+/** Tool calls a verifier may spend per candidate on top of the finder floor —
+ * see verifierToolCallCap. */
+const VERIFY_CALLS_PER_CANDIDATE = 5;
+
+/** The verifier's tool-call budget. A finder gets maxToolCalls for one lens,
+ * but since sharding became opt-in one verifier re-traces every candidate,
+ * and a finder-sized cap on a 25-candidate bundle would fail the whole stage
+ * open — the one thing Stage 2 exists to prevent. So the budget scales with
+ * the candidate count and never drops below the finder cap; 0 (disabled)
+ * stays 0. Pure so tests pin the scaling. */
+export function verifierToolCallCap(maxToolCalls: number, candidateCount: number): number {
+  if (maxToolCalls <= 0) return 0;
+  return Math.max(maxToolCalls, candidateCount * VERIFY_CALLS_PER_CANDIDATE);
+}
+
 /** The changed files a verifier's candidates actually name, in diff order.
  * Scoping the verifier's diff to these (instead of every changed file) keeps
  * its task dense and under the byte cap, so fitTask stops truncating the very
@@ -1216,7 +1231,7 @@ export async function runReview(opts: {
         vDiff,
       ).task;
     };
-    const runVerifier = (task: string, label: string) =>
+    const runVerifier = (task: string, label: string, candidateCount: number) =>
       withStallRetry({ label, notify: deps.notify, signal }, () =>
         runChild(
           vAgent,
@@ -1225,7 +1240,7 @@ export async function runReview(opts: {
           {
             timeoutMs: config.timeoutMs,
             idleTimeoutMs: config.idleTimeoutMs,
-            maxToolCalls: config.maxToolCalls,
+            maxToolCalls: verifierToolCallCap(config.maxToolCalls, candidateCount),
             signal,
             cwd: repoRoot,
             fallbackModel: vPlan.fallbackModel,
@@ -1251,7 +1266,7 @@ export async function runReview(opts: {
       const relevantFiles = config.diffOnly ? files : selectCandidateFiles(files, candidates);
       try {
         const vTask = await buildVerifyTask(candidates, relevantFiles);
-        const run = await runVerifier(vTask, "verifier");
+        const run = await runVerifier(vTask, "verifier", candidates.length);
         if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
         bundle = applyVerdicts(candidates, parseVerdicts(run.text));
         usageParts.push(run.usage);
@@ -1273,7 +1288,7 @@ export async function runReview(opts: {
             shard.entries.map((e) => e.finding),
             shard.files,
           );
-          const run = await runVerifier(task, `verifier ${i + 1}/${shards.length}`);
+          const run = await runVerifier(task, `verifier ${i + 1}/${shards.length}`, shard.entries.length);
           if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
           return { verdicts: parseVerdicts(run.text), usage: run.usage };
         }),

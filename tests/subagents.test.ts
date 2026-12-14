@@ -1005,6 +1005,25 @@ describe("runChild", () => {
     expect(child.killed).toBe(true);
   });
 
+  it("rejects an adopted child's completion promise on the tool-call cap", async () => {
+    const child = fakeChild();
+    let handle: AdoptedHandle<ChildRun> | undefined;
+    const promise = runChild(
+      AGENT,
+      "task",
+      undefined,
+      { timeoutMs: 5000, maxToolCalls: 1, adoptAfterMs: 5, onAdopted: (h) => ((handle = h), "t-1") },
+      () => child,
+    );
+    await expect(promise).resolves.toEqual({ adopted: true, id: "t-1" });
+    child.stdoutEmit(`${toolStartLine("a")}\n`);
+    child.stdoutEmit(`${toolEndLine("a")}\n`);
+    child.stdoutEmit(`${toolStartLine("b")}\n`);
+    const err = (await handle!.completion.catch((e: unknown) => e)) as Error;
+    expect(isToolCapError(err)).toBe(true);
+    expect(child.killed).toBe(true);
+  });
+
   it("stands down while a tool executes: a quiet long tool run is not a stall", async () => {
     const child = fakeChild();
     const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, idleTimeoutMs: 60 }, () => child);

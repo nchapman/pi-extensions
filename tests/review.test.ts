@@ -43,6 +43,7 @@ import {
   syntheticNewFileDiff,
   trackedSpawn,
   truncateUtf8Bytes,
+  verifierToolCallCap,
   TASK_MAX_BYTES,
   type DiffFile,
   verifyAgent,
@@ -162,23 +163,39 @@ function silentChild(): ChildLike {
   return child as unknown as ChildLike;
 }
 
-/** A child that starts `n` tool calls and then waits to be killed — the
- * shape of a finder exploring without converging, for exercising the
- * tool-call budget end to end. */
-function childWithToolCalls(n: number): ChildLike {
+/** A child that starts `n` tool calls; with `finalText` it then reports and
+ * exits 0, otherwise it waits to be killed — the shape of a finder exploring
+ * without converging. For exercising the tool-call budget end to end. */
+function childWithToolCalls(n: number, finalText?: string): ChildLike {
   const child = new EE() as unknown as { stdout: EE; stderr: EE } & EventEmitter;
-  (child as unknown as { stdout: EE; stderr: EE }).stdout = new EE();
+  const stdout = new EE();
+  (child as unknown as { stdout: EE; stderr: EE }).stdout = stdout;
   (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
   (child as unknown as { kill: (sig?: string) => void }).kill = () => queueMicrotask(() => child.emit("close", null));
   queueMicrotask(() => {
     for (let i = 0; i < n; i++) {
-      const line = JSON.stringify({
+      const start = JSON.stringify({
         type: "tool_execution_start",
         toolCallId: `c${i}`,
         toolName: "read",
         args: { path: "f" },
       });
-      (child as unknown as { stdout: EE }).stdout.emit("data", Buffer.from(`${line}\n`));
+      const end = JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: `c${i}`,
+        toolName: "read",
+        result: { content: [] },
+        isError: false,
+      });
+      stdout.emit("data", Buffer.from(`${start}\n${end}\n`));
+    }
+    if (finalText !== undefined) {
+      const done = JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: finalText }] },
+      });
+      stdout.emit("data", Buffer.from(`${done}\n`));
+      child.emit("close", 0);
     }
   });
   return child as unknown as ChildLike;
@@ -650,6 +667,7 @@ describe("parseReviewConfig", () => {
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "0" }).maxToolCalls).toBe(0); // numeric zero disables
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "banana" }).maxToolCalls).toBe(50);
     expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "999" }).maxToolCalls).toBe(500); // clamped to max
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "" }).maxToolCalls).toBe(50); // blank is unset, not 0
     expect(c.model).toBe("ollama/qwen3");
     expect(c.checkCmd).toBe("npm run check");
     expect(c.persist).toBe(false);
@@ -1349,6 +1367,19 @@ describe("selectCandidateFiles", () => {
     // just a.ts would drop b.ts's region from the verifier's task.
     const candidates = [finding({ file: "a.ts" }), finding({ file: "typo/b.ts" })];
     expect(selectCandidateFiles(files, candidates)).toEqual(files);
+  });
+});
+
+describe("verifierToolCallCap", () => {
+  it("scales with the candidate count, never below the finder cap", () => {
+    expect(verifierToolCallCap(50, 3)).toBe(50); // floor: small bundles get the finder budget
+    expect(verifierToolCallCap(50, 10)).toBe(50);
+    expect(verifierToolCallCap(50, 25)).toBe(125); // 5 calls per candidate once that exceeds the floor
+    expect(verifierToolCallCap(3, 2)).toBe(10);
+  });
+
+  it("keeps 0 as disabled", () => {
+    expect(verifierToolCallCap(0, 25)).toBe(0);
   });
 });
 
@@ -3438,6 +3469,56 @@ describe("runReview", () => {
     expect(result.findings.map((f) => f.title)).toEqual(["A bug", "C bug"]);
     expect(result.findingCount).toBe(2);
     expect(result.report).toContain("guard prevents b");
+  });
+
+  it("scales the verifier's tool-call budget with the candidate count", async () => {
+    const diff = ["a", "b"]
+      .map((n) =>
+        [
+          `diff --git a/src/${n}.ts b/src/${n}.ts`,
+          `--- a/src/${n}.ts`,
+          `+++ b/src/${n}.ts`,
+          "@@ -1,1 +1,1 @@",
+          `-old${n}`,
+          `+new${n}`,
+        ].join("\n"),
+      )
+      .join("\n");
+    // Finder cap 3, two candidates → the verifier may make 10 calls. It makes
+    // 6 — over the finder cap, under its own — and must finish, not be killed.
+    const spawn = (() => {
+      const tasks: string[] = [];
+      const fn = ((_c: string, args: string[], _o: unknown) => {
+        const task = String(args[args.lastIndexOf("--") + 1]);
+        tasks.push(task);
+        if (task.includes("Correctness and logic"))
+          return childWithMessage(
+            '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
+          );
+        if (task.startsWith("# Verify"))
+          return childWithToolCalls(
+            6,
+            '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"},{"id":2,"verdict":"confirmed","reason":"traced b"}]\n```',
+          );
+        return childWithMessage("[]");
+      }) as SpawnFn & { tasks: string[] };
+      fn.tasks = tasks;
+      return fn;
+    })();
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ maxToolCalls: 3 }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
+    expect(result.report).not.toContain("tool-call budget");
+    expect(result.report).not.toContain("Verification stage failed");
   });
 
   it("verifies candidates in parallel file shards and maps verdicts back to global ids", async () => {
