@@ -157,7 +157,10 @@ async function judgeFindings(
           lastText = run.text;
           const parsed = parseJudge(run.text);
           if (parsed) return { run, parsed };
-          lastErr = new Error("judge output unparseable");
+          // run.error is the provider's own message when the child produced
+          // nothing — without it a failed request is indistinguishable from
+          // a silent model, and that gap hid a dead judge for weeks.
+          lastErr = new Error(run.error ? `judge produced no output: ${run.error}` : "judge output unparseable");
         } catch (err) {
           lastErr = err;
         }

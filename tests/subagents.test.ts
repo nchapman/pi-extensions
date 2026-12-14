@@ -825,6 +825,49 @@ describe("runChild", () => {
     child.close(0);
     const r = await promise;
     expect(r.text).toBe("(no output)");
+    expect(r.error).toBeUndefined();
+  });
+
+  it("reports the provider error behind a text-less run", async () => {
+    // pi exits 0 after a failed request; the error only rides on the message.
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000 }, () => child);
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage: "400: developer is not one of [...]",
+          content: [],
+        },
+      }) + "\n",
+    );
+    child.close(0);
+    const r = await promise;
+    expect(r.text).toBe("(no output)");
+    expect(r.error).toBe("400: developer is not one of [...]");
+  });
+
+  it("drops the provider error once a later message produces text", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000 }, () => child);
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "502 bad gateway", content: [] },
+      }) + "\n",
+    );
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: "recovered" }] },
+      }) + "\n",
+    );
+    child.close(0);
+    const r = await promise;
+    expect(r.text).toBe("recovered");
+    expect(r.error).toBeUndefined();
   });
 
   it("sums per-message usage across the child run", async () => {

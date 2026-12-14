@@ -623,6 +623,10 @@ export interface ChildStats {
 /** What runChild resolves with: the child's final text plus its cumulative usage, when reported. */
 export interface ChildRun {
   text: string;
+  /** The provider error from the child's last assistant message, present only
+   *  when the child produced no text: pi exits 0 after a failed request, so
+   *  without this a text-less child is indistinguishable from a silent one. */
+  error?: string;
   usage?: ChildUsage;
   stats: ChildStats;
 }
@@ -1022,6 +1026,7 @@ export function runChild(
       let stdoutBuf = "";
       let stderrBuf = "";
       let lastText = "";
+      let lastError = "";
 
       // Tool-call budget: kill a child that keeps calling tools past its cap.
       // A reviewer that has not reported after this many calls is exploring
@@ -1078,7 +1083,7 @@ export function runChild(
             success?: boolean;
             error?: string;
             assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string; content?: unknown };
-            message?: { role?: string; usage?: unknown; content?: unknown };
+            message?: { role?: string; usage?: unknown; content?: unknown; stopReason?: string; errorMessage?: string };
           };
           // rpc: pi refused the prompt outright (an id a provider checks) —
           // the structured counterpart of the exit path's model-resolution
@@ -1196,6 +1201,9 @@ export function runChild(
             // mirrors pi's own session accounting (message_update resets per request).
             if (looksLikeUsage(event.message.usage)) {
               lastUsage = lastUsage ? addUsage(lastUsage, event.message.usage) : event.message.usage;
+            }
+            if (event.message.stopReason === "error" && typeof event.message.errorMessage === "string") {
+              lastError = event.message.errorMessage;
             }
             const text = extractAssistantText(event.message.content);
             if (text) {
@@ -1365,7 +1373,12 @@ export function runChild(
         fail: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void,
       ) => {
         if (code === 0)
-          fulfill({ text: fallbackNote + (lastText || "(no output)"), usage: lastUsage, stats: childStats() });
+          fulfill({
+            text: fallbackNote + (lastText || "(no output)"),
+            error: lastText ? undefined : lastError || undefined,
+            usage: lastUsage,
+            stats: childStats(),
+          });
         else {
           // A model the child cannot resolve is the extension-isolation trap —
           // but only claim it when the child truly ran extensionless; with -e
