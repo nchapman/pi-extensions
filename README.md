@@ -288,9 +288,9 @@ Configure local proxies and gateways (such as Ollama, vLLM, or LM Studio) in `~/
 
 The extension queries `<baseUrl>/models` and mirrors discovered models into pi's `~/.pi/agent/models.json`, ensuring headless and subagent runs can resolve them. Subagents can also load the extension directly (`extensions: [openai-gateways]` in the agent file, or `PI_SUBAGENT_EXTENSIONS`) — the child then discovers the live catalog itself instead of relying on the mirror.
 
-### Thinking levels for gateway models
+### Thinking levels and sampling for gateway models
 
-Gateway `/models` listings carry no reasoning signal, so discovered models default to `reasoning: false`. Declare thinking support per model with `modelOverrides` (pi's models.json vocabulary, keyed by exact model id); the flags survive every catalog refresh and are written into the mirror, so headless runs get them too:
+Gateway `/models` listings carry no reasoning signal, so discovered models default to `reasoning: false`. Declare thinking support and sampling per model with `modelOverrides` (pi's models.json vocabulary, keyed by exact model id); the fields survive every catalog refresh and are written into the mirror, so headless runs get them too:
 
 ```json
 {
@@ -307,6 +307,21 @@ Gateway `/models` listings carry no reasoning signal, so discovered models defau
           "high": "high",
           "xhigh": "xhigh",
           "max": null
+        },
+        "samplingParams": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0
+        },
+        "samplingParamsByThinkingLevel": {
+          "off": {
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "presence_penalty": 1.5
+          }
         }
       }
     }
@@ -314,7 +329,9 @@ Gateway `/models` listings carry no reasoning signal, so discovered models defau
 }
 ```
 
-A string is the wire value sent for that pi thinking level; `null` hides the level, so `/thinking` offers exactly the model's supported set (here `off`/`low`/`high`/`xhigh`). Overrides apply by exact id — alias ids served by the gateway need their own entries — and never add models. Only `reasoning` and `thinkingLevelMap` are supported for now; invalid fields are dropped silently. Seed entries in `models` accept the same two fields as a fallback.
+A string is the wire value sent for that pi thinking level; `null` hides the level, so `/thinking` offers exactly the model's supported set (here `off`/`low`/`high`/`xhigh`). Overrides apply by exact id — alias ids served by the gateway need their own entries — and never add models. Supported fields: `reasoning`, `thinkingLevelMap`, `samplingParams`, and `samplingParamsByThinkingLevel`; invalid fields are dropped silently. Seed entries in `models` accept the same fields as a fallback.
+
+`samplingParams` are pi's free-form request-body fields for OpenAI-compatible APIs (e.g. `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`), merged into every request. `samplingParamsByThinkingLevel` overrides them per pi thinking level (`off`/`minimal`/…/`max`, not the `thinkingLevelMap` wire values); pi merges base → effective-level override per key, so levels and keys left out inherit the base. The example above is Qwen's recommended split: thinking-mode sampling as the base, non-thinking values under `off`.
 
 ## Configuration
 

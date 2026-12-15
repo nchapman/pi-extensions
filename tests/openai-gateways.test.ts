@@ -137,6 +137,21 @@ describe("storedToModels", () => {
     );
     expect(model.thinkingLevelMap).toEqual({ xhigh: "xhigh", max: null });
   });
+
+  it("preserves persisted sampling params", () => {
+    const [model] = storedToModels(
+      [
+        {
+          id: "qwen",
+          samplingParams: { temperature: 1.0, top_p: 0.95 },
+          samplingParamsByThinkingLevel: { off: { temperature: 0.7 } },
+        },
+      ],
+      DEFAULTS,
+    );
+    expect(model.samplingParams).toEqual({ temperature: 1.0, top_p: 0.95 });
+    expect(model.samplingParamsByThinkingLevel).toEqual({ off: { temperature: 0.7 } });
+  });
 });
 
 describe("applyModelOverrides", () => {
@@ -171,6 +186,28 @@ describe("applyModelOverrides", () => {
       a: { thinkingLevelMap: { high: "new" } },
     });
     expect(out[0].thinkingLevelMap).toEqual({ high: "new" });
+  });
+
+  it("applies sampling params by exact id, replacing persisted ones wholesale", () => {
+    const out = applyModelOverrides(
+      [
+        {
+          id: "a",
+          samplingParams: { temperature: 0.1 },
+          samplingParamsByThinkingLevel: { off: { top_p: 0.1 } },
+        },
+        { id: "b" },
+      ],
+      {
+        a: {
+          samplingParams: { temperature: 1.0, top_p: 0.95 },
+          samplingParamsByThinkingLevel: { off: { temperature: 0.7 } },
+        },
+      },
+    );
+    expect(out[0].samplingParams).toEqual({ temperature: 1.0, top_p: 0.95 });
+    expect(out[0].samplingParamsByThinkingLevel).toEqual({ off: { temperature: 0.7 } });
+    expect(out[1]).toEqual({ id: "b" });
   });
 });
 
@@ -289,6 +326,75 @@ describe("parseGateways", () => {
     });
     expect(gateways[0].seedModels).toEqual([{ id: "s", reasoning: true, thinkingLevelMap: { low: "low" } }]);
   });
+
+  it("parses sampling params in modelOverrides", () => {
+    const { gateways, skipped } = parseGateways({
+      yeti: {
+        baseUrl: "http://yeti:8080/v1",
+        modelOverrides: {
+          "qwen4-35b-a3b": {
+            reasoning: true,
+            samplingParams: { temperature: 1.0, top_p: 0.95, top_k: 20 },
+            samplingParamsByThinkingLevel: { off: { temperature: 0.7, top_p: 0.8, presence_penalty: 1.5 } },
+          },
+        },
+      },
+    });
+    expect(skipped).toEqual([]);
+    expect(gateways[0].modelOverrides["qwen4-35b-a3b"]).toEqual({
+      reasoning: true,
+      samplingParams: { temperature: 1.0, top_p: 0.95, top_k: 20 },
+      samplingParamsByThinkingLevel: { off: { temperature: 0.7, top_p: 0.8, presence_penalty: 1.5 } },
+    });
+  });
+
+  it("keeps an override with only sampling fields", () => {
+    const { gateways } = parseGateways({
+      g: { baseUrl: "http://g:8080/v1", modelOverrides: { m: { samplingParams: { temperature: 0.7 } } } },
+    });
+    expect(gateways[0].modelOverrides).toEqual({ m: { samplingParams: { temperature: 0.7 } } });
+  });
+
+  it("coerces invalid sampling override shapes silently instead of throwing", () => {
+    const { gateways, skipped } = parseGateways({
+      g: {
+        baseUrl: "http://g:8080/v1",
+        modelOverrides: {
+          ok: {
+            samplingParams: { temperature: 0.7 },
+            samplingParamsByThinkingLevel: { off: { top_p: 0.8 }, bogus: { temperature: 0 }, high: "nope" },
+          },
+          badParams: { samplingParams: "hot" }, // no valid field left: entry dropped
+          emptyParams: { samplingParams: {} }, // dropped
+          arrayParams: { samplingParams: [1, 2] }, // dropped
+          unknownLevels: { samplingParamsByThinkingLevel: { turbo: { temperature: 0 } } }, // dropped
+          nullLevel: { samplingParamsByThinkingLevel: { off: null } }, // dropped
+        },
+      },
+    });
+    expect(skipped).toEqual([]);
+    expect(gateways[0].modelOverrides).toEqual({
+      ok: { samplingParams: { temperature: 0.7 }, samplingParamsByThinkingLevel: { off: { top_p: 0.8 } } },
+    });
+  });
+
+  it("parses sampling params on seed models, dropping unknown levels", () => {
+    const { gateways } = parseGateways({
+      g: {
+        baseUrl: "http://g:8080/v1",
+        models: [
+          {
+            id: "s",
+            samplingParams: { temperature: 0.7 },
+            samplingParamsByThinkingLevel: { off: { top_p: 0.8 }, bogus: { temperature: 0 } },
+          },
+        ],
+      },
+    });
+    expect(gateways[0].seedModels).toEqual([
+      { id: "s", samplingParams: { temperature: 0.7 }, samplingParamsByThinkingLevel: { off: { top_p: 0.8 } } },
+    ]);
+  });
 });
 
 describe("loadGateways", () => {
@@ -395,6 +501,25 @@ describe("mirrorProviderEntry", () => {
         input: ["text", "image"],
         contextWindow: 8192,
         maxTokens: 4096,
+      },
+      { id: "bare" },
+    ]);
+  });
+
+  it("carries sampling params only when defined", () => {
+    const entry = mirrorProviderEntry(gw, [
+      {
+        id: "sampled",
+        samplingParams: { temperature: 1.0, top_p: 0.95 },
+        samplingParamsByThinkingLevel: { off: { temperature: 0.7 } },
+      },
+      { id: "bare" },
+    ]);
+    expect(entry.models).toEqual([
+      {
+        id: "sampled",
+        samplingParams: { temperature: 1.0, top_p: 0.95 },
+        samplingParamsByThinkingLevel: { off: { temperature: 0.7 } },
       },
       { id: "bare" },
     ]);
@@ -825,5 +950,44 @@ describe("registerGateways", () => {
       stored: undefined,
     })) as { id: string; reasoning: boolean }[];
     expect(models).toMatchObject([{ id: "seed", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" } }]);
+  });
+
+  it("config sampling params survive live discovery in the mirror and the returned catalog", async () => {
+    const config = JSON.stringify({
+      "gw-a": {
+        baseUrl: "http://gw-a:8080/v1",
+        modelOverrides: {
+          "live-a": {
+            reasoning: true,
+            samplingParams: { temperature: 1.0, top_p: 0.95 },
+            samplingParamsByThinkingLevel: { off: { temperature: 0.7, top_p: 0.8 } },
+          },
+        },
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ data: [{ id: "live-a" }] })),
+    );
+    const { pi, providers } = makePi();
+    const { deps, lastMirror } = makeDeps(undefined, undefined, config);
+    registerGateways(pi, deps);
+
+    await vi.waitFor(() => {
+      expect(lastMirror().providers["gw-a"].models[0].samplingParams).toEqual({ temperature: 1.0, top_p: 0.95 });
+    });
+    expect(lastMirror().providers["gw-a"].models[0].samplingParamsByThinkingLevel).toEqual({
+      off: { temperature: 0.7, top_p: 0.8 },
+    });
+
+    const models = (await providers.get("gw-a")!.refreshModels({
+      signal: new AbortController().signal,
+      stored: undefined,
+    })) as { id: string }[];
+    expect(models[0]).toMatchObject({
+      id: "live-a",
+      samplingParams: { temperature: 1.0, top_p: 0.95 },
+      samplingParamsByThinkingLevel: { off: { temperature: 0.7, top_p: 0.8 } },
+    });
   });
 });

@@ -32,13 +32,16 @@
  * reasoning signal (llama-swap declares tools/vision only), so discovery
  * defaults every model to reasoning:false. A per-gateway `modelOverrides`
  * map (pi's models.json vocabulary, keyed by exact model id) carries
- * `reasoning` and `thinkingLevelMap` and is applied at the single catalog
+ * `reasoning`, `thinkingLevelMap`, `samplingParams`, and
+ * `samplingParamsByThinkingLevel` and is applied at the single catalog
  * chokepoint — live discovery, stored fallback, and seeds all flow through
- * it — so refreshes can never clobber the flags, in both the catalog pi
- * sees and the models.json mirror headless children read. Deliberately
- * narrow for now: only those two fields, overrides never add models, and
- * unknown ids are inert. Auto-detection (e.g. probing the upstream) is
- * deferred until the ideal gateway solution is settled.
+ * it — so refreshes can never clobber them, in both the catalog pi
+ * sees and the models.json mirror headless children read. Overrides never
+ * add models, and unknown ids are inert. Sampling params are pi's free-form
+ * request-body fields (OpenAI-compatible APIs only); per-level entries use
+ * pi thinking-level keys and merge over the base per key at request time.
+ * Auto-detection (e.g. probing the upstream) is deferred until the ideal
+ * gateway solution is settled.
  */
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -58,6 +61,8 @@ export interface StoredModel {
   name?: string;
   reasoning?: boolean;
   thinkingLevelMap?: ThinkingLevelMap;
+  samplingParams?: SamplingParams;
+  samplingParamsByThinkingLevel?: SamplingParamsByThinkingLevel;
   input?: ("text" | "image")[];
   contextWindow?: number;
   maxTokens?: number;
@@ -70,10 +75,17 @@ export type ChatModel = Extract<ProviderModelConfig, { type?: "chat" }>;
 export type ThinkingLevelMap = NonNullable<ChatModel["thinkingLevelMap"]>;
 type ThinkingLevel = keyof ThinkingLevelMap;
 
-/** Per-model config override. Deliberately narrow: thinking support only (see header). */
+/** Free-form sampling fields merged into every request body. Derived from pi's chat config so the pin stays authoritative. */
+export type SamplingParams = NonNullable<ChatModel["samplingParams"]>;
+/** Per-pi-thinking-level sampling overrides; pi merges them over the base per key at request time. */
+export type SamplingParamsByThinkingLevel = NonNullable<ChatModel["samplingParamsByThinkingLevel"]>;
+
+/** Per-model config override: thinking support and sampling params (see header). */
 export interface ModelOverride {
   reasoning?: boolean;
   thinkingLevelMap?: ThinkingLevelMap;
+  samplingParams?: SamplingParams;
+  samplingParamsByThinkingLevel?: SamplingParamsByThinkingLevel;
 }
 export type ModelOverrides = Record<string, ModelOverride>;
 
@@ -154,6 +166,10 @@ export function storedToModels(
       name: m.name ?? m.id,
       reasoning: m.reasoning ?? false,
       ...(m.thinkingLevelMap !== undefined ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+      ...(m.samplingParams !== undefined ? { samplingParams: m.samplingParams } : {}),
+      ...(m.samplingParamsByThinkingLevel !== undefined
+        ? { samplingParamsByThinkingLevel: m.samplingParamsByThinkingLevel }
+        : {}),
       input: m.input ?? ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: m.contextWindow ?? defaults.contextWindow,
@@ -190,16 +206,45 @@ function parseThinkingLevelMap(value: unknown): ThinkingLevelMap | undefined {
   return Object.keys(map).length > 0 ? map : undefined;
 }
 
+/** Keep a plain object of sampling fields verbatim (pi's free-form vocabulary); anything else means "no params". */
+function parseSamplingParams(value: unknown): SamplingParams | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** Keep only known pi levels with usable sampling objects; an empty result means "no per-level params". */
+function parseSamplingParamsByThinkingLevel(value: unknown): SamplingParamsByThinkingLevel | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const map: SamplingParamsByThinkingLevel = {};
+  for (const [level, v] of Object.entries(value)) {
+    if (!THINKING_LEVEL_SET.has(level)) continue;
+    const params = parseSamplingParams(v);
+    if (params) map[level as keyof SamplingParamsByThinkingLevel] = params;
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
+}
+
 /** Parse one modelOverrides entry; null when no valid field survives (silent coercion, never throws). */
 function parseModelOverride(value: unknown): ModelOverride | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const m = value as Record<string, unknown>;
   const reasoning = typeof m.reasoning === "boolean" ? m.reasoning : undefined;
   const thinkingLevelMap = parseThinkingLevelMap(m.thinkingLevelMap);
-  if (reasoning === undefined && thinkingLevelMap === undefined) return null;
+  const samplingParams = parseSamplingParams(m.samplingParams);
+  const samplingParamsByThinkingLevel = parseSamplingParamsByThinkingLevel(m.samplingParamsByThinkingLevel);
+  if (
+    reasoning === undefined &&
+    thinkingLevelMap === undefined &&
+    samplingParams === undefined &&
+    samplingParamsByThinkingLevel === undefined
+  )
+    return null;
   return {
     ...(reasoning !== undefined ? { reasoning } : {}),
     ...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
+    ...(samplingParams !== undefined ? { samplingParams } : {}),
+    ...(samplingParamsByThinkingLevel !== undefined ? { samplingParamsByThinkingLevel } : {}),
   };
 }
 
@@ -217,8 +262,9 @@ export function parseModelOverrides(value: unknown): ModelOverrides {
 
 /**
  * Apply config overrides by exact model id. Never adds models, never mutates
- * the input; a thinkingLevelMap replaces any persisted one wholesale (the
- * config is the source of truth, matching how the mirror owns its entries).
+ * the input; thinkingLevelMap and sampling fields replace any persisted ones
+ * wholesale (the config is the source of truth, matching how the mirror owns
+ * its entries).
  */
 export function applyModelOverrides<T extends StoredModel>(
   models: readonly T[],
@@ -231,6 +277,9 @@ export function applyModelOverrides<T extends StoredModel>(
     const patch: ModelOverride = {};
     if (override.reasoning !== undefined) patch.reasoning = override.reasoning;
     if (override.thinkingLevelMap !== undefined) patch.thinkingLevelMap = override.thinkingLevelMap;
+    if (override.samplingParams !== undefined) patch.samplingParams = override.samplingParams;
+    if (override.samplingParamsByThinkingLevel !== undefined)
+      patch.samplingParamsByThinkingLevel = override.samplingParamsByThinkingLevel;
     return { ...model, ...patch } as T;
   });
 }
@@ -248,6 +297,8 @@ function parseSeedModel(value: unknown): StoredModel | null {
     name: typeof m.name === "string" && m.name.length > 0 ? m.name : undefined,
     reasoning: m.reasoning === true ? true : undefined,
     thinkingLevelMap: parseThinkingLevelMap(m.thinkingLevelMap),
+    samplingParams: parseSamplingParams(m.samplingParams),
+    samplingParamsByThinkingLevel: parseSamplingParamsByThinkingLevel(m.samplingParamsByThinkingLevel),
     input: input && input.length > 0 ? input : undefined,
     contextWindow: parseTokenCount(m.contextWindow),
     maxTokens: parseTokenCount(m.maxTokens),
@@ -351,6 +402,10 @@ export function mirrorProviderEntry(gateway: Gateway, models: readonly StoredMod
       ...(m.name !== undefined ? { name: m.name } : {}),
       ...(m.reasoning !== undefined ? { reasoning: m.reasoning } : {}),
       ...(m.thinkingLevelMap !== undefined ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+      ...(m.samplingParams !== undefined ? { samplingParams: m.samplingParams } : {}),
+      ...(m.samplingParamsByThinkingLevel !== undefined
+        ? { samplingParamsByThinkingLevel: m.samplingParamsByThinkingLevel }
+        : {}),
       ...(m.input !== undefined ? { input: [...m.input] } : {}),
       ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
       ...(m.maxTokens !== undefined ? { maxTokens: m.maxTokens } : {}),
