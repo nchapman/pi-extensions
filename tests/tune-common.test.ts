@@ -43,6 +43,24 @@ describe("loopStats", () => {
     expect(s).toMatchObject({ calls: 4, maxRepeat: 3, wasted: 2, selfTerminated: true, findings: 0 });
     expect(loopStats(trace as never, "security/0", 25).selfTerminated).toBe(false);
   });
+
+  it("calls a run that died without a final text failed, not self-terminated", () => {
+    // A gateway refusing a sampling value: the child reports an error and
+    // exits — no calls, no steer, no answer. That is the worst row, not the best.
+    const trace = recs([
+      `${JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage: "400: invalid sampling parameters",
+          content: [],
+        },
+      })}\n`,
+    ]);
+    const s = loopStats(trace as never, "correctness/0", undefined);
+    expect(s).toMatchObject({ calls: 0, answered: false, selfTerminated: false });
+  });
 });
 
 describe("summarize", () => {
@@ -54,6 +72,7 @@ describe("summarize", () => {
         turns: 5,
         maxRepeat: 3,
         wasted: 2,
+        answered: true,
         selfTerminated: false,
         findings: 2,
         durationMs: 10_000,
@@ -64,6 +83,7 @@ describe("summarize", () => {
         turns: 9,
         maxRepeat: 1,
         wasted: 0,
+        answered: true,
         selfTerminated: true,
         findings: 1,
         durationMs: 30_000,

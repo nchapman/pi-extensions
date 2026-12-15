@@ -51,12 +51,16 @@ export interface ChildLoopStats {
   wasted: number;
   /** Finished by itself rather than at the wrap-up steer. */
   selfTerminated: boolean;
+  /** Wrote a final answer at all. */
+  answered: boolean;
   findings: number;
   durationMs: number;
 }
 
-/** Parse the finder's final JSON array out of its last assistant text. */
-export function findingsInTrace(records: ReturnType<typeof parseTrace>): number {
+/** The finder's final answer: its last non-empty assistant text. Empty when
+ *  the child died before writing one — a refused request, a kill — which is
+ *  a failed run, not a finder that stopped on its own. */
+export function finalTextInTrace(records: ReturnType<typeof parseTrace>): string {
   let last = "";
   let buf = "";
   const onLine = (line: string) => {
@@ -84,9 +88,14 @@ export function findingsInTrace(records: ReturnType<typeof parseTrace>): number 
       buf = buf.slice(nl + 1);
     }
   }
+  return last;
+}
+
+/** Parse the finder's final JSON array out of its last assistant text. */
+export function findingsInTrace(records: ReturnType<typeof parseTrace>): number {
   // Let the production parser do what it does in the pipeline: the count a
   // run reports and the count a finder wrote are then the same number.
-  return parseFindings(last, "trace").length;
+  return parseFindings(finalTextInTrace(records), "trace").length;
 }
 
 export function loopStats(
@@ -101,7 +110,11 @@ export function loopStats(
     turns: d.turns,
     maxRepeat: Math.max(0, ...d.repeated.map((r) => r.count)),
     wasted: d.repeated.reduce((a, r) => a + r.count - 1, 0),
-    selfTerminated: wrappedUpAt === undefined,
+    // No steer and an answer: it stopped on its own. No answer is a dead run
+    // whatever the steer did — the gateway refusing a sampling value shows
+    // up here as 0 calls in 0s and must not read as the best outcome.
+    answered: finalTextInTrace(records).trim().length > 0,
+    selfTerminated: wrappedUpAt === undefined && finalTextInTrace(records).trim().length > 0,
     findings: findingsInTrace(records),
     durationMs: d.durationMs,
   };

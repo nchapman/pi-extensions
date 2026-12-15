@@ -38,7 +38,7 @@ const ROW =
 
 const fmt = (c: ChildLoopStats) =>
   `${c.label.padEnd(14)} calls ${String(c.calls).padStart(2)} turns ${String(c.turns).padStart(2)} maxRepeat ${String(c.maxRepeat).padStart(2)} wasted ${String(c.wasted).padStart(2)} ${
-    c.selfTerminated ? "self-stop " : "at-budget "
+    !c.answered ? "FAILED    " : c.selfTerminated ? "self-stop " : "at-budget "
   } findings ${c.findings} ${(c.durationMs / 1000).toFixed(0)}s`;
 
 describe("sampling tuner", () => {
@@ -97,7 +97,9 @@ describe("sampling tuner", () => {
                   turns: c.turns,
                   maxRepeat: 0,
                   wasted: 0,
-                  selfTerminated: c.wrappedUpAt === undefined,
+                  // No trace to read the answer from: the pipeline's own verdict.
+                  answered: c.status === "ok",
+                  selfTerminated: c.wrappedUpAt === undefined && c.status === "ok",
                   findings: 0,
                   durationMs: c.durationMs,
                 };
