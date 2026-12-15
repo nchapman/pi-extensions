@@ -21,6 +21,7 @@ import {
   isExcludedPath,
   mergeFindings,
   mergeRanges,
+  parseFinderOutput,
   parseFindings,
   parseReviewArgs,
   registerReview,
@@ -322,8 +323,8 @@ function childWithToolCalls(n: number, finalText?: string): ChildLike {
   return child as unknown as ChildLike;
 }
 
-/** A child that runs `n` tool-bearing turns — one call per turn, each closed by
- *  an assistant message_end — then reports `finalText` and exits 0, or waits
+/** A child that runs `n` tool-bearing turns — one call per turn, each following
+ *  the assistant message_end that requested it — then reports `finalText` and exits 0, or waits
  *  to be killed. For exercising the turn budget end to end. */
 function childWithTurns(n: number, finalText?: string): ChildLike {
   const child = new EE() as unknown as { stdout: EE; stderr: EE } & EventEmitter;
@@ -334,9 +335,10 @@ function childWithTurns(n: number, finalText?: string): ChildLike {
   queueMicrotask(() => {
     for (let i = 0; i < n; i++) {
       const lines = [
+        { type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [] } },
         { type: "tool_execution_start", toolCallId: `c${i}`, toolName: "read", args: { path: "f" } },
         { type: "tool_execution_end", toolCallId: `c${i}`, toolName: "read", result: { content: [] }, isError: false },
-        { type: "message_end", message: { role: "assistant", content: [] } },
+        { type: "turn_end", message: { role: "assistant", content: [] } },
       ];
       stdout.emit("data", Buffer.from(`${lines.map((l) => JSON.stringify(l)).join("\n")}\n`));
     }
@@ -1282,6 +1284,11 @@ describe("chunkDiffFiles", () => {
     expect(chunks.every((c) => c.chars <= 96_000)).toBe(true);
   });
 
+  it("does not spend another chunk when the remaining files cannot be split evenly", () => {
+    // Closing after 2 leaves 19 characters but [6, 5, 8] needs three slots, not two.
+    expect(chunkDiffFiles(sized(1, 1, 6, 5, 8), 10).map((c) => c.chars)).toEqual([8, 5, 8]);
+  });
+
   it("returns no chunks for no files", () => {
     expect(chunkDiffFiles([], 96_000)).toEqual([]);
   });
@@ -1476,6 +1483,13 @@ describe("parseFindings", () => {
     const arr = [{ file: "src/a.ts", title: "T" }];
     expect(parseFindings(`Here is my report:\n${JSON.stringify(arr)}\nThat is all.`, "l")).toHaveLength(1);
   });
+
+  it.each(["[]", "[ \n ]", "No issues.\n```json\n[]\n```", "[model fallback: unavailable]\n[]"])(
+    "accepts explicit empty reports: %s",
+    (text) => {
+      expect(parseFinderOutput(text, "correctness")).toEqual([]);
+    },
+  );
 
   it("uses the outer array when a finding carries a nested array field", () => {
     const arr = [
@@ -3643,12 +3657,12 @@ describe("runReview", () => {
       expect(notes.some((n) => n.includes("stalled"))).toBe(false);
       expect(result.childRuns.find((c) => c.label === "correctness/0")).toMatchObject({
         status: "error",
-        turns: 10,
+        turns: 11,
         toolCalls: 11,
         wrappedUpTurns: 6,
       });
       expect(result.report).toMatch(
-        /\| finder correctness\/0 \| [^|]+ \| 11 \| 10 \| \d+s \| — \| 0 \| turn cap, wrapped at turn 6 \|/,
+        /\| finder correctness\/0 \| [^|]+ \| 11 \| 11 \| \d+s \| — \| 0 \| turn cap, wrapped at turn 6 \|/,
       );
     });
 
@@ -3737,6 +3751,50 @@ describe("runReview", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it.each([
+    "I will check that file",
+    '[{"title":"missing path"}]',
+    '[{"title":"missing path","details":[]}]',
+    '{"findings": []}',
+    "I will check array[] next",
+  ])("does not credit malformed finder output as coverage: %s", async (text) => {
+    const spawn = fakeSpawn((task) => (task.includes("Correctness and logic") ? text : "[]"));
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG(),
+      target: { kind: "default" },
+      deps: emptyDeps({ spawnFn: spawn }) as never,
+      provided: { sections: [{ label: "fixture", text: SAMPLE_DIFF }], repoRoot: "/repo", targetLabel: "fixture" },
+    });
+    expect(result.coverage.lensGaps).toEqual(["correctness/0"]);
+    expect(result.coverage.errors[0]).toMatch(/unparseable findings/);
+    expect(result.childRuns.find((c) => c.label === "correctness/0")).toMatchObject({ status: "error", attempts: 1 });
+  });
+
+  it.each(["[]", '[{"id":99,"verdict":"confirmed"}]', '[{"id":1.5,"verdict":"rejected"}]'])(
+    "keeps candidates and reports a verifier with no usable verdicts: %s",
+    async (text) => {
+      const spawn = fakeSpawn((task) =>
+        task.startsWith("# Verify")
+          ? text
+          : task.includes("Correctness and logic")
+            ? '[{"file":"src/a.ts","title":"A"}]'
+            : "[]",
+      );
+      const result = await runReview({
+        cwd: "/repo",
+        config: CONFIG(),
+        target: { kind: "default" },
+        deps: emptyDeps({ spawnFn: spawn }) as never,
+        provided: { sections: [{ label: "fixture", text: SAMPLE_DIFF }], repoRoot: "/repo", targetLabel: "fixture" },
+      });
+      expect(result.findingCount).toBe(1);
+      expect(result.childRuns.find((c) => c.role === "verifier")?.status).toBe("error");
+      expect(result.coverage.errors).toHaveLength(1);
+      expect(summarizeForTool(result)).toContain("unverified");
+    },
+  );
 
   it("reads a text-less finder that exits 0 after a failed request as a failure, not as 0 findings", async () => {
     // pi exits 0 after a failed request, so the run fulfills with no text and

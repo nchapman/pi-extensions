@@ -13,24 +13,8 @@ import path from "node:path";
 // Config
 // ---------------------------------------------------------------------------
 
-/** Default finder model — the self-hosted yeti pick ($0 marginal, local), at
- * the chat template's default thinking (ON). Deliberately NOT `:off`: genuine
- * thinking-off was measured to make the finder never converge. The gateway
- * now declares the model `reasoning: true` + a `thinkingLevelMap`, so `:off`
- * sends `reasoning_effort: "off"` and really suppresses reasoning — and with
- * no reasoning the model emits pure reactive tool calls with no step at which
- * it decides it has enough: on the same diff, `:off` ran 38 and 247 tool
- * calls without reporting (216 of the 247 were re-reads of one file at
- * jittered offsets) while the template default converged in 36 calls / 205s.
- * In production, every review from the moment `:off` went genuine (Dec 13
- * 20:18) ran to the 20-minute hard timeout across four repos — 55M–559M
- * tokens each — after ~50 healthy runs at 29s–1305s before it. Thinking ON
- * is also the configuration the yeti eval numbers were measured under
- * (2026-12, code-review-bench, 10 PRs / 31 issues, deepseek-flash judge):
- * 77.4% recall, 90.9% Critical/High, ~166s/PR, 135.9k tokens/PR. `:off`
- * stays available via PI_REVIEW_MODEL / --model for anyone re-baselining —
- * expect finders to hit PI_REVIEW_MAX_TOOL_CALLS. pi's `provider/id:thinking`
- * suffix means those still override model and level together. */
+/** Leave thinking to pi unless the caller selects a level via the model
+ * suffix. Explicit `:off` often led to repeated tool calls in local trials. */
 export const DEFAULT_REVIEW_MODEL = "yeti/qwen4-35b-a3b";
 
 /** Review assurance level. `full` (default; `thorough` is accepted as its
@@ -93,22 +77,12 @@ export interface ReviewConfig {
    * and a wrapped-up verifier leaves the rest disclosed as unverified. The
    * kill stays behind it as a fail-safe at `toolCallHardCap` of this (1.6×,
    * at least +10): a child that ignores the steer still fails in seconds,
-   * not minutes. The evidence rules ask a child to trace callers and guards,
-   * and one running without thinking never decides it has enough (measured:
-   * 87% of one such finder's calls walked a host package's dist tree at 1.6s
-   * per cached turn until the 20-minute hard timeout — on every review from
-   * the moment thinking-off went genuine, across four repos). With thinking
-   * on, healthy finders finish in a few dozen calls. The default is a load
-   * knob, not a speed knob: on one diff, 25 found what 50 found (2 findings
-   * each, twice) on half the cumulative tokens (2.4–2.9M vs 4.9M), with wall
-   * time unchanged — the slow children are slow per turn (thinking), not per
-   * call. 0 disables both the wrap-up and the kill (children then run on the
-   * print transport). */
+   * not minutes. 0 disables both tool-call limits, not the RPC transport. */
   maxToolCalls: number;
   /** Char budget for attaching changed files' current contents to finder
    * tasks — collapses the re-read round trips that dominate child wall time
-   * (0 disables). A ceiling, not an entitlement: the task travels as one
-   * argv argument under TASK_MAX_BYTES, so the diff and this budget compete
+   * (0 disables). A ceiling, not an entitlement: the task is capped at
+   * TASK_MAX_BYTES, so the diff and this budget compete
    * for the same ~120KB and a child gets min(attachChars, envelope − diff). */
   attachChars: number;
   /** Model override for all stages. */

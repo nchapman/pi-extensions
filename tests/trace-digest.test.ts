@@ -74,6 +74,18 @@ describe("digestTrace", () => {
     expect(d.repeated).toEqual([{ key: "read src/a.ts", count: 2 }]);
   });
 
+  it("compares full arguments, not the shortened display text, and ignores key order", () => {
+    const path = "src/" + "x".repeat(205);
+    const calls = [
+      { path, offset: 1 },
+      { path, offset: 2 },
+      { offset: 1, path },
+      { path, offset: 1, limit: 10 },
+    ];
+    const d = digestTrace(calls.map((args, i) => ({ t: i, chunk: `${tool(String(i), "read", args)}\n` })));
+    expect(d.repeated.map((r) => r.count)).toEqual([2]);
+  });
+
   it("labels a message and the tool calls it makes with the same turn", () => {
     const d = digestTrace(records);
     expect(d.steps.slice(0, 2).every((s) => s.kind !== "steer" && s.turn === 1)).toBe(true);

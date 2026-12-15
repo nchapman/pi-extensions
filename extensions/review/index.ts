@@ -90,8 +90,8 @@
  * - Honesty over coverage: chunks the child cap or a finder failure left
  *   uncovered are named in the report as not reviewed — never listed under
  *   reviewed files. Coverage derives from finder outcomes, not the plan.
- * - Task text is byte-capped (TASK_MAX_BYTES, under Linux MAX_ARG_STRLEN):
- *   the task is one execve argument, so an uncapped diff would fail to spawn.
+ * - Task text is byte-capped (TASK_MAX_BYTES) so attachments and diff
+ *   share one predictable budget even though RPC removes the argv limit.
  * - Children are tracked and killed on session shutdown — nothing outlives
  *   the session (the superbash invariant).
  * - Dead requests are detected, not awaited: a child silent on stdout for

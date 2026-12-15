@@ -30,10 +30,11 @@ export interface Finding {
  * array never matched at all. This walks brackets with string and escape
  * awareness instead. Candidates run from the end; a nested array (a field's
  * value) parses first but yields nothing usable, so the search continues
- * outward. When nothing is usable the rearmost parseable array is returned so
- * callers still see a broken output as such rather than as an empty one. */
+ * outward. Never treat a nested [] or array syntax in prose as a clean report. */
 function lastJsonArray(text: string, accepts: (entries: unknown[]) => boolean): unknown[] | null {
-  let fallback: unknown[] | null = null;
+  // The runner can prepend a model-resolution note to a bare answer.
+  const answer = text.trim().replace(/^\[model fallback: [^\n]*\]\n/, "");
+  if (/^\[\s*\]$/.test(answer) || /(?:^|\n)```(?:json)?\s*\[\s*\]\s*```$/i.test(answer)) return [];
   // A code-heavy finding can contain hundreds of short bracket pairs. Charge
   // for the scan instead of stopping after 500 candidates, with a minimum
   // cost to bound JSON.parse attempts on prose like "[ref]" repeated forever.
@@ -54,9 +55,8 @@ function lastJsonArray(text: string, accepts: (entries: unknown[]) => boolean): 
     }
     if (!Array.isArray(parsed)) continue;
     if (accepts(parsed)) return parsed;
-    fallback ??= parsed;
   }
-  return fallback;
+  return null;
 }
 
 /** Index of the bracket closing the one at `start`, skipping string contents
@@ -95,10 +95,15 @@ function boundedString(raw: unknown): string {
  * (no file, empty title) rather than failing the whole finder.
  */
 export function parseFindings(text: string, lens: string): Finding[] {
+  return parseFinderOutput(text, lens) ?? [];
+}
+
+/** Coverage requires a usable answer. Only an explicit [] means no findings. */
+export function parseFinderOutput(text: string, lens: string): Finding[] | null {
   const arr = lastJsonArray(text, (entries) =>
     entries.some((e) => typeof e === "object" && e !== null && "file" in e && "title" in e),
   );
-  if (!arr) return [];
+  if (!arr) return null;
   const out: Finding[] = [];
   for (const raw of arr) {
     if (typeof raw !== "object" || raw === null) continue;
@@ -118,7 +123,7 @@ export function parseFindings(text: string, lens: string): Finding[] {
       lenses: [lens],
     });
   }
-  return out;
+  return arr.length && !out.length ? null : out;
 }
 
 function normalizeTitle(title: string): string {
@@ -198,13 +203,19 @@ export function parseVerdicts(text: string): Verdict[] | null {
   for (const raw of arr) {
     if (typeof raw !== "object" || raw === null) continue;
     const r = raw as Record<string, unknown>;
-    const id = Number(r.id);
+    // Never round a malformed verdict onto a different candidate.
+    const id = typeof r.id === "string" ? Number(r.id) : r.id;
     const verdict = r.verdict;
-    if (!Number.isFinite(id) || (verdict !== "confirmed" && verdict !== "rejected" && verdict !== "downgraded")) {
+    if (
+      typeof id !== "number" ||
+      !Number.isSafeInteger(id) ||
+      id < 1 ||
+      (verdict !== "confirmed" && verdict !== "rejected" && verdict !== "downgraded")
+    ) {
       continue;
     }
     out.push({
-      id: Math.floor(id),
+      id,
       verdict,
       severity: SEVERITIES.has(r.severity as Severity) ? (r.severity as Severity) : undefined,
       reason: boundedString(r.reason),

@@ -33,7 +33,7 @@ import {
   TASK_MAX_BYTES,
 } from "./diff";
 import type { DiffFile, DiffSection } from "./diff";
-import { applyVerdicts, mergeFindings, parseFindings, parseVerdicts } from "./findings";
+import { applyVerdicts, mergeFindings, parseFinderOutput, parseVerdicts } from "./findings";
 import type { Finding, Severity, Verdict, VerifiedBundle } from "./findings";
 import { FINDER_LENSES, finderAgent, finderTask, verifyAgent, verifyTask } from "./lenses";
 
@@ -152,7 +152,7 @@ export function defaultShell(cwd: string): (command: string) => Promise<string |
  *  Dec 13 slowdown (every run pinned at the timeout, 55M–559M tokens) and
  *  visible in no artifact at the time. Counted from the stream, because the
  *  yeti gateway reports no reasoning split in usage. */
-export interface ChildRunStat {
+export interface ChildRunStat extends ChildStats {
   role: "finder" | "verifier";
   /** `lens/chunk` for finders (`correctness/0`); `verifier`, or `i/n` for a verifier shard. */
   label: string;
@@ -160,18 +160,8 @@ export interface ChildRunStat {
   /** Failure message, whole — the sidecar keeps it, the table shows its kind. */
   error?: string;
   usage?: ChildUsage;
-  model: string;
-  thinking?: string;
-  attempts: number;
-  durationMs: number;
-  turns: number;
-  toolCalls: number;
-  /** The thinking signal — see ChildStats.thinkingChars. */
-  thinkingChars: number;
-  /** Tool-call count at which the child was steered to wrap up, when it was. */
-  wrappedUpAt?: number;
-  /** Turn at which the child was steered to wrap up, when it was. */
-  wrappedUpTurns?: number;
+  /** Parsed findings before merge, for successful finders only. */
+  findingCount?: number;
 }
 
 /** Counters for a child whose stats never arrived (a non-child error on the
@@ -264,6 +254,8 @@ export interface ReviewResult {
    * exposed so callers that cannot reach the written report — e.g. the report
    * write itself failed — still surface the disclosures. */
   notes: string[];
+  /** Full-mode verification skipped or failed to check every candidate. */
+  unverified?: boolean;
   /** The final (capped) findings behind the report — data, not just display. */
   findings: Finding[];
   /** Finder and verifier-shard failures and lens coverage gaps, disclosed in
@@ -935,21 +927,8 @@ export function isNoOutputError(reason: unknown): boolean {
   return reason instanceof Error && (reason as Error & { noOutput?: boolean }).noOutput === true;
 }
 
-/** Reads a fulfilled run that carried no text as the failure it is. */
-function failWithoutText(_label: string): (run: ChildRun) => ChildRun {
-  // `label` is the retry note's, not the error's.
-  return (run) => {
-    if (!("adopted" in run) && run.noText) throw noOutputError(run);
-    return run;
-  };
-}
-
-/** Run a child, retrying exactly once when it stalls. A silent child is the
- * one transient failure worth a re-attempt — the request died mid-run, and a
- * fresh child simply re-does the work; every other error surfaces as-is.
- * Usage burned by stalled attempts is carried into the result (or onto the
- * terminal error, when the retry fails too) so the spend stays accounted.
- * Pure wrapper over an injected run for direct testing. */
+/** Retry one stalled, stuck or textless child. Credit both attempts' usage
+ * even when the retry fails; the counters describe the final attempt. */
 export async function withStallRetry(
   opts: { label: string; notify: ReviewDeps["notify"]; signal?: AbortSignal },
   run: () => Promise<ChildRun>,
@@ -961,6 +940,7 @@ export async function withStallRetry(
   for (let attempt = 1; ; attempt++) {
     try {
       const result = await run();
+      if (result.noText) throw noOutputError(result);
       const usage = sumUsages([carried, result.usage]);
       // A retried child's counters are its last attempt's; the row says so.
       return retried ? { ...result, usage, stats: { ...result.stats, attempts: result.stats.attempts + 1 } } : result;
@@ -1351,12 +1331,16 @@ export async function runReview(opts: {
             fallbackModel: plan.fallbackModel,
           },
           deps.spawnFn,
-        ).then(failWithoutText(label)),
+        ),
       ).then(
         (r) => {
-          const outcome = "adopted" in r ? "backgrounded" : `${parseFindings(r.text, run.lens).length} finding(s)`;
-          deps.notify(`${label} done (${++finderDone}/${runs.length}): ${outcome}`, "info");
-          return r;
+          const findings = parseFinderOutput(r.text, run.lens);
+          if (!findings) {
+            deps.notify(`${label} failed (${++finderDone}/${runs.length}): unparseable findings`, "warning");
+            throw Object.assign(new Error("unparseable findings"), { stats: r.stats, usage: r.usage });
+          }
+          deps.notify(`${label} done (${++finderDone}/${runs.length}): ${findings.length} finding(s)`, "info");
+          return { run: r, findings };
         },
         (err: unknown) => {
           // A cancelled review rejects its in-flight children — that is the
@@ -1385,10 +1369,14 @@ export async function runReview(opts: {
       childRuns.push(statFromError("finder", `${runs[i].lens}/${runs[i].chunk}`, r.reason, config.model));
       const u = (r.reason as { usage?: ChildUsage })?.usage;
       if (u) usageParts.push(u);
-    } else if (!("adopted" in r.value)) {
-      findingLists.push(parseFindings(r.value.text, runs[i].lens));
-      usageParts.push(r.value.usage);
-      childRuns.push(statFromRun("finder", `${runs[i].lens}/${runs[i].chunk}`, r.value));
+    } else {
+      const { run, findings } = r.value;
+      findingLists.push(findings);
+      usageParts.push(run.usage);
+      childRuns.push({
+        ...statFromRun("finder", `${runs[i].lens}/${runs[i].chunk}`, run),
+        findingCount: findings.length,
+      });
       const covered = lensCoverage.get(runs[i].chunk) ?? [];
       covered.push(runs[i].lens);
       lensCoverage.set(runs[i].chunk, covered);
@@ -1397,9 +1385,7 @@ export async function runReview(opts: {
   // Planned (lens, chunk) runs that never reported — the lens-level view of
   // the errors above, so the tool summary can name the missing lens instead
   // of just counting errors ("1 error(s)" does not say robustness is gone).
-  const lensGaps = runs
-    .filter((_, i) => findResults[i].status === "rejected" || "adopted" in findResults[i].value)
-    .map((r) => `${r.lens}/${r.chunk}`);
+  const lensGaps = runs.filter((_, i) => findResults[i].status === "rejected").map((r) => `${r.lens}/${r.chunk}`);
   const candidates = mergeFindings(findingLists);
 
   // Stage 2: verify.
@@ -1457,148 +1443,93 @@ export async function runReview(opts: {
         vDiff,
       ).task;
     };
-    const runVerifier = (task: string, label: string, candidateCount: number) =>
-      withStallRetry({ label, notify: deps.notify, signal }, () =>
-        runChild(
-          vAgent,
-          task,
-          vPlan.model,
-          {
-            timeoutMs: config.timeoutMs,
-            idleTimeoutMs: config.idleTimeoutMs,
-            maxToolCalls: toolCallHardCap(verifierToolCallCap(config.maxToolCalls, candidateCount)),
-            wrapUpAt: verifierToolCallCap(config.maxToolCalls, candidateCount),
-            wrapUpMessage: VERIFIER_WRAP_UP,
-            signal,
-            cwd: repoRoot,
-            fallbackModel: vPlan.fallbackModel,
-          },
-          deps.spawnFn,
-        ).then(failWithoutText(label)),
-      );
-    // A verifier that judged some but not all candidates must not read as
-    // having verified all of them: the un-verdicted ones stay (fail-open) and
-    // are counted in the notes. Covers the single verifier and every shard.
-    // Candidates from failed shards are already counted by the "verification
-    // incomplete" note, so only the shortfall beyond those is news; a total
-    // wipeout is the unverified banner's to disclose.
-    const discloseVerdictShortfall = (applied: VerifiedBundle, n: number, alreadyDisclosed = 0) => {
-      const unverdicted = applied.unverdicted ?? 0;
-      const shortfall = unverdicted - alreadyDisclosed;
-      if (applied.unverified || shortfall <= 0) return;
-      errors.push(`verifier returned ${n - unverdicted} of ${n} verdict(s); ${shortfall} candidate(s) left unverified`);
-    };
+    // A single verifier is one shard in original candidate order. Keep the
+    // full diff when there is no tree to consult or any path is unmatched.
+    const scoped = config.diffOnly ? files : selectCandidateFiles(files, candidates);
+    const split = config.verifyShards > 1 && scoped !== files;
+    const shards: VerifyShard[] = split
+      ? partitionVerifyShards(scoped, candidates, config.verifyShards)
+      : [{ files: scoped, entries: candidates.map((finding, index) => ({ finding, index })) }];
+    const sharded = shards.length > 1;
+    const shardLabel = (i: number) => (sharded ? `${i + 1}/${shards.length}` : "verifier");
 
-    // Verification may shard candidates by file: related claims (and a
-    // cross-file mechanism) stay in one shard, each shard's diff is scoped to
-    // its files, and the shards run concurrently (capped by concurrency). A
-    // single verifier is kept when there is no working tree to recover
-    // stripped cross-file evidence (diffOnly — the eval's world) or any
-    // candidate path is unmatched (selectCandidateFiles falls back to the
-    // full diff) — and it is the default, because verifyShards is 1: every
-    // shard repeats the fixed child cost and parallel requests only queue on
-    // a slot-limited local endpoint, so sharding bought nothing there.
-    const allMatch = candidates.every((c) => files.some((f) => f.path === c.file));
-    const distinctFiles = new Set(candidates.map((c) => c.file)).size;
-    const shardCount = config.diffOnly || !allMatch ? 1 : Math.min(config.verifyShards, distinctFiles);
-
-    if (shardCount <= 1) {
-      const relevantFiles = config.diffOnly ? files : selectCandidateFiles(files, candidates);
-      try {
-        const vTask = await buildVerifyTask(candidates, relevantFiles);
-        const run = await runVerifier(vTask, "verifier", candidates.length);
-        if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
-        const verdicts = parseVerdicts(run.text);
-        bundle = applyVerdicts(candidates, verdicts);
-        discloseVerdictShortfall(bundle, candidates.length);
-        usageParts.push(run.usage);
-        if (verdicts === null) {
-          // The child finished; its output is what failed — fail-open, with the
-          // row and a note saying so, exactly as a shard would.
-          childRuns.push({
-            ...statFromRun("verifier", "verifier", run),
-            status: "error",
-            error: "verifier returned unparseable verdicts",
-          });
-          errors.push("verifier returned unparseable verdicts");
-        } else {
-          childRuns.push(statFromRun("verifier", "verifier", run));
-        }
-      } catch (err) {
-        const e = err as Error & { usage?: ChildUsage };
+    const results = await runWithLimit(
+      shards.map((shard, i) => async () => {
         if (signal?.aborted) throw new Error("review aborted");
-        errors.push(`verification failed: ${e.message}`);
-        childRuns.push(statFromError("verifier", "verifier", e, vPlan.model));
-        if (e.usage) usageParts.push(e.usage);
-        bundle = { findings: candidates, rejected: [], unverified: true };
+        const task = await buildVerifyTask(
+          shard.entries.map((e) => e.finding),
+          shard.files,
+        );
+        const label = sharded ? `verifier ${shardLabel(i)}` : "verifier";
+        const wrapUpAt = verifierToolCallCap(config.maxToolCalls, shard.entries.length);
+        return withStallRetry({ label, notify: deps.notify, signal }, () =>
+          runChild(
+            vAgent,
+            task,
+            vPlan.model,
+            {
+              timeoutMs: config.timeoutMs,
+              idleTimeoutMs: config.idleTimeoutMs,
+              maxToolCalls: toolCallHardCap(wrapUpAt),
+              wrapUpAt,
+              wrapUpMessage: VERIFIER_WRAP_UP,
+              signal,
+              cwd: repoRoot,
+              fallbackModel: vPlan.fallbackModel,
+            },
+            deps.spawnFn,
+          ),
+        );
+      }),
+      config.concurrency,
+    );
+    if (signal?.aborted) throw new Error("review aborted");
+
+    // Translate local ids once. A failed shard keeps its findings and its
+    // spend, but contributes no verdicts. Don't credit [] or unknown ids.
+    const merged: Verdict[] = [];
+    let failedShards = 0;
+    let unchecked = 0;
+    results.forEach((r, i) => {
+      const shard = shards[i];
+      const label = shardLabel(i);
+      const stat =
+        r.status === "rejected"
+          ? statFromError("verifier", label, r.reason, vPlan.model)
+          : statFromRun("verifier", label, r.value);
+      usageParts.push(stat.usage);
+      childRuns.push(stat);
+      if (r.status === "fulfilled") {
+        const verdicts = parseVerdicts(r.value.text);
+        const before = merged.length;
+        for (const v of verdicts ?? []) {
+          const entry = shard.entries[v.id - 1];
+          if (entry) merged.push({ ...v, id: entry.index + 1 });
+        }
+        if (merged.length > before) return;
+        stat.status = "error";
+        stat.error = verdicts ? "verifier returned no usable verdicts" : "verifier returned unparseable verdicts";
       }
-    } else {
-      const shards = partitionVerifyShards(files, candidates, shardCount);
-      const results = await runWithLimit(
-        shards.map((shard, i) => async () => {
-          // Mirror the finder wave: a queued shard short-circuits on cancel
-          // instead of doing its bounded reads and spawn/kill churn.
-          if (signal?.aborted) throw new Error("review aborted");
-          const task = await buildVerifyTask(
-            shard.entries.map((e) => e.finding),
-            shard.files,
-          );
-          const run = await runVerifier(task, `verifier ${i + 1}/${shards.length}`, shard.entries.length);
-          if ("adopted" in run) throw new Error("verifier backgrounded unexpectedly");
-          return {
-            verdicts: parseVerdicts(run.text),
-            usage: run.usage,
-            stat: statFromRun("verifier", `${i + 1}/${shards.length}`, run),
-          };
-        }),
-        Math.min(config.concurrency, shards.length) || 1,
-      );
-      if (signal?.aborted) throw new Error("review aborted");
-      // Map each shard's locally-numbered verdicts back to global candidate ids
-      // and merge. A shard that dies or returns unparseable verdicts fails open:
-      // its candidates stay, disclosed as unverified rather than silently
-      // dropped or trusted. Only a total wipeout banners the whole bundle.
-      const merged: Verdict[] = [];
-      let usable = false;
-      let failedShards = 0;
-      let unverifiedCount = 0;
-      results.forEach((r, i) => {
-        const shard = shards[i];
+      failedShards++;
+      unchecked += shard.entries.length;
+      if (sharded) {
         const where = shard.files.map((f) => f.path).join(", ");
-        if (r.status === "rejected") {
-          failedShards++;
-          unverifiedCount += shard.entries.length;
-          const e = r.reason as Error & { usage?: ChildUsage };
-          errors.push(`verifier shard ${i + 1} (${where}) failed: ${e.message}`);
-          childRuns.push(statFromError("verifier", `${i + 1}/${shards.length}`, e, vPlan.model));
-          if (e.usage) usageParts.push(e.usage);
-          return;
-        }
-        usageParts.push(r.value.usage);
-        if (r.value.verdicts === null) {
-          // The child finished; its output is what failed. The row says so.
-          childRuns.push({ ...r.value.stat, status: "error", error: "verifier returned unparseable verdicts" });
-          failedShards++;
-          unverifiedCount += shard.entries.length;
-          errors.push(`verifier shard ${i + 1} (${where}): unparseable verdicts`);
-          return;
-        }
-        childRuns.push(r.value.stat);
-        usable = true;
-        for (const v of r.value.verdicts) {
-          if (v.id >= 1 && v.id <= shard.entries.length) merged.push({ ...v, id: shard.entries[v.id - 1].index + 1 });
-        }
-      });
-      if (!usable) {
-        bundle = { findings: candidates, rejected: [], unverified: true };
+        errors.push(`verifier shard ${i + 1} (${where}) failed: ${stat.error}`);
       } else {
-        bundle = applyVerdicts(candidates, merged);
-        discloseVerdictShortfall(bundle, candidates.length, unverifiedCount);
-        if (failedShards > 0)
-          errors.push(
-            `verification incomplete: ${unverifiedCount} candidate(s) left unverified (${failedShards} verifier shard(s) failed)`,
-          );
+        errors.push(r.status === "rejected" ? `verification failed: ${stat.error}` : stat.error!);
       }
+    });
+    bundle = applyVerdicts(candidates, merged);
+    if (!bundle.unverified) {
+      const missing = bundle.unverdicted ?? 0;
+      if (missing > unchecked)
+        errors.push(
+          `verifier returned ${candidates.length - missing} of ${candidates.length} verdict(s); ${missing - unchecked} candidate(s) left unverified`,
+        );
+      if (failedShards > 0)
+        errors.push(
+          `verification incomplete: ${unchecked} candidate(s) left unverified (${failedShards} verifier shard(s) failed)`,
+        );
     }
   }
 
@@ -1654,6 +1585,7 @@ export async function runReview(opts: {
     },
     usage,
     findingCount: capped.length,
+    unverified: capped.length > 0 && (!verifyEnabled || bundle.unverified || !!bundle.unverdicted),
     mode: config.mode,
     childRuns,
     startedAt,
@@ -1736,6 +1668,7 @@ export function summarizeForTool(result: ReviewResult, reportPath?: string): str
   const lines: string[] = [];
   if (result.mode === "fast")
     lines.push("Fast mode: correctness + security lenses only, verification skipped — findings unverified.");
+  else if (result.unverified) lines.push("Verification incomplete or skipped — findings may be unverified.");
   const bySev = { critical: 0, important: 0, suggestion: 0 };
   for (const f of result.findings) bySev[f.severity]++;
   const counts = [

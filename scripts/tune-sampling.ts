@@ -16,7 +16,7 @@
  * openai-gateways.json by hand afterwards. Results append to .pi/review/tune/.
  * Candidates and statistics live in tune-common.ts (unit-tested there).
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, onTestFinished } from "vitest";
@@ -65,11 +65,13 @@ describe("sampling tuner", () => {
     writeFileSync(logPath, `${lines.join("\n")}\n`);
 
     const config = tuneReviewConfig(process.env);
+    const details: string[] = [];
     for (const [index, candidate] of candidates.entries()) {
       for (let rep = 1; rep <= reps; rep++) {
         const name = `${candidate.name}-r${rep}`;
         writeFileSync(join(scratch, "models.json"), `${JSON.stringify(scratchCatalog(candidate, source), null, 2)}\n`);
-        const traceDir = join(outDir, "traces", name);
+        // Isolate repetitions: a missing trace must never reuse an older sample.
+        const traceDir = `${logBase}-${index + 1}-r${rep}-traces`;
         // The child runner reads these paths from the environment.
         process.env.PI_CODING_AGENT_DIR = scratch;
         process.env.PI_SUBAGENT_TRACE_DIR = traceDir;
@@ -84,30 +86,15 @@ describe("sampling tuner", () => {
         });
         const children: ChildLoopStats[] = result.childRuns
           .filter((c) => c.role === "finder")
-          .map((c) => {
-            const file = existsSync(traceDir) ? findTrace(traceDir, c.label) : undefined;
-            return file
-              ? loopStats(parseTrace(readFileSync(file, "utf8")), c.label, c.wrappedUpAt)
-              : {
-                  label: c.label,
-                  calls: c.toolCalls,
-                  turns: c.turns,
-                  maxRepeat: 0,
-                  wasted: 0,
-                  // No trace to read the answer from: the pipeline's own verdict.
-                  answered: c.status === "ok",
-                  selfTerminated: c.wrappedUpAt === undefined && c.status === "ok",
-                  findings: 0,
-                  durationMs: c.durationMs,
-                };
-          });
+          .map((c) => loopStats(parseTrace(readFileSync(findTrace(traceDir, c.label), "utf8")), c));
         const s = summarize(children);
         const cacheRead = ((result.usage?.cacheRead ?? 0) / 1_000_000).toFixed(1);
         const row = `| ${candidate.name} | ${rep} | ${s.selfTerminated}/${s.finders} | ${s.calls} | ${s.maxRepeat} | ${s.wastedPct}% | ${s.findings} | ${s.secs} | ${cacheRead}M | ${result.findingCount} |`;
         lines.push(row);
         console.log(`\n${ROW}\n${row}`);
         for (const c of children) console.log(`  ${fmt(c)}`);
-        writeFileSync(logPath, `${lines.join("\n")}\n\n${children.map((c) => `- ${fmt(c)}`).join("\n")}\n`);
+        details.push(`## ${name}`, `Traces: ${traceDir}`, ...children.map((c) => `- ${fmt(c)}`), "");
+        writeFileSync(logPath, [...lines, "", ...details].join("\n"));
         // The verifier fails open. Keep its full report, including any
         // disclosures about unverified candidates, alongside the counts.
         if (config.verify) {

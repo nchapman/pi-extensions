@@ -1,4 +1,4 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -851,6 +851,25 @@ describe("runChild", () => {
     expect(r.error).toBe("400: developer is not one of [...]");
   });
 
+  it("does not report earlier tool commentary as the result of a failed final request", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, {}, () => child);
+    child.stdoutEmit(`${jsonLine("checking...")}\n${toolStartLine("a")}\n${toolEndLine("a")}\n`);
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "502 bad gateway", content: [] },
+      }) + "\n",
+    );
+    child.close(0);
+    await expect(promise).resolves.toMatchObject({
+      text: "(no output)",
+      noText: true,
+      error: "502 bad gateway",
+      stats: { turns: 2, toolCalls: 1 },
+    });
+  });
+
   it("drops the provider error once a later message produces text", async () => {
     const child = fakeChild();
     const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000 }, () => child);
@@ -1203,12 +1222,32 @@ describe("runChild", () => {
     }
   });
 
+  it("rpc: a handled prompt shuts down without waiting for agent_settled", async () => {
+    const child = fakeChild();
+    const promise = runChild(AGENT, "task", undefined, {}, () => child);
+    child.stdoutEmit(
+      JSON.stringify({
+        type: "response",
+        command: "prompt",
+        id: "prompt",
+        success: true,
+        data: { disposition: "handled" },
+      }) + "\n",
+    );
+    expect(child.stdin.ended).toBe(true);
+    child.close(0);
+    await expect(promise).resolves.toMatchObject({ text: "(no output)", noText: true });
+    expect(child.killSignals).toEqual([]);
+  });
+
   it("rpc: a child spawned without a piped stdin fails fast instead of stalling", async () => {
     const bare = fakeChild();
     delete (bare as { stdin?: unknown }).stdin; // a spawn that did not pipe stdin
-    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 60_000, transport: "rpc" }, () => bare);
+    const { signal } = new AbortController();
+    const promise = runChild(AGENT, "task", undefined, { signal, timeoutMs: 60_000, transport: "rpc" }, () => bare);
     await expect(promise).rejects.toThrow('Subagent "reviewer" could not start: rpc transport requires a piped stdin');
     expect(bare.killed).toBe(true);
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
   });
 
   it("steers the child to wrap up once it reaches wrapUpAt, and the run completes normally", async () => {
@@ -1255,39 +1294,32 @@ describe("runChild", () => {
       { timeoutMs: 5000, wrapUpTurns: 2, maxTurns: 4, wrapUpMessage: "stop" },
       () => child,
     );
-    const closeTurn = () =>
-      child.stdoutEmit(`${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [] } })}\n`);
     const toolTurn = (id: string) => {
-      child.stdoutEmit(`${toolStartLine(id)}\n`);
-      child.stdoutEmit(`${toolEndLine(id)}\n`);
-      closeTurn();
+      child.stdoutEmit(`${jsonLine("")}\n${toolStartLine(id)}\n${toolEndLine(id)}\n{"type":"turn_end"}\n`);
     };
-    toolTurn("a"); // turn 1: under the budget
+    toolTurn("a");
     expect(child.stdin.commands).toHaveLength(1);
-    child.stdoutEmit(`${toolStartLine("b")}\n`); // turn 2: at the budget, still calling tools
+    toolTurn("b");
     expect(child.stdin.commands[1]).toEqual({ type: "steer", message: "stop" });
-    child.stdoutEmit(`${toolEndLine("b")}\n`);
-    closeTurn();
-    toolTurn("c"); // turns 3–4: the fail-safe allows four more tool-bearing turns
+    toolTurn("c");
     toolTurn("d");
     expect(child.killed).toBe(false);
-    child.stdoutEmit(`${toolStartLine("e")}\n`); // turn 5: one past the cap
+    toolTurn("e");
     const err = (await promise.catch((e: unknown) => e)) as Error & { stats: ChildStats };
     expect(err.message).toMatch(/exceeded its turn budget \(cap 4, made 5 turns, model pi default\)/);
     expect(isToolCapError(err)).toBe(true);
     expect(isStalledError(err)).toBe(false);
     expect(child.killed).toBe(true);
-    expect(err.stats).toMatchObject({ turns: 4, toolCalls: 5, wrappedUpTurns: 2 });
+    expect(err.stats).toMatchObject({ turns: 5, toolCalls: 5, wrappedUpTurns: 2 });
     expect(err.stats.wrappedUpAt).toBeUndefined();
   });
 
   it("the answer turn — no tools — is never counted against the turn budget", async () => {
     const child = fakeChild();
-    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpTurns: 1, maxTurns: 2 }, () => child);
-    child.stdoutEmit(`${toolStartLine("a")}\n`); // turn 1: at the budget → steered
+    const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpTurns: 1, maxTurns: 1 }, () => child);
+    child.stdoutEmit(`${jsonLine("")}\n${toolStartLine("a")}\n`); // turn 1: at the budget → steered
     expect(child.stdin.commands[1]?.type).toBe("steer");
     child.stdoutEmit(`${toolEndLine("a")}\n`);
-    child.stdoutEmit(`${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [] } })}\n`);
     child.stdoutEmit(`${jsonLine("done")}\n`); // turn 2: the answer, no tools — over the cap, but finishing
     child.close(0);
     expect((await promise).text).toBe("done");
@@ -1325,6 +1357,7 @@ describe("runChild", () => {
   it("rpc: a refused prompt kills the child and fails the run with pi's error, falling back when the model is not found", async () => {
     vi.useFakeTimers();
     try {
+      const { signal } = new AbortController();
       const kids: FakeChild[] = [];
       const spawns: string[][] = [];
       const spawn = ((_c: string, args: string[], _o: unknown) => {
@@ -1336,14 +1369,15 @@ describe("runChild", () => {
         AGENT,
         "task",
         "yeti/nope",
-        { timeoutMs: 5000, transport: "rpc", fallbackModel: "yeti/backup" },
+        { signal, timeoutMs: 5000, transport: "rpc", fallbackModel: "yeti/backup" },
         spawn,
       );
       // pi answers the prompt with a structured failure and stays alive, idle.
       kids[0].stdoutEmit(refusalLine("Model not found: yeti/nope"));
-      expect(kids[0].killSignals).toEqual(["SIGKILL"]);
+      expect(kids[0].killSignals).toEqual(["SIGTERM"]);
       // The respawn is immediate; the abandoned child's close is ignored.
       expect(kids).toHaveLength(2);
+      expect(getEventListeners(signal, "abort")).toHaveLength(1);
       expect(spawns[1][spawns[1].indexOf("--model") + 1]).toBe("yeti/backup");
       expect(kids[1].stdin.commands[0]).toMatchObject({ type: "prompt", message: "task" });
       kids[0].close(null);
@@ -1356,16 +1390,17 @@ describe("runChild", () => {
       expect(r.stats).toMatchObject({ model: "yeti/backup", attempts: 2 });
       // The abandoned attempt's hard timeout was disarmed with it.
       vi.advanceTimersByTime(60_000);
-      expect(kids[0].killSignals).toEqual(["SIGKILL"]);
+      expect(kids[0].killSignals).toEqual(["SIGTERM"]);
       expect(kids[1].killSignals).toEqual([]);
 
       // Without a fallback the refusal itself is the error — no retry onto pi's
       // default model.
-      const p2 = runChild(AGENT, "task", "yeti/nope", { timeoutMs: 5000, transport: "rpc" }, spawn);
+      const p2 = runChild(AGENT, "task", "yeti/nope", { signal, timeoutMs: 5000, transport: "rpc" }, spawn);
       kids[2].stdoutEmit(refusalLine("Model not found: yeti/nope"));
       await expect(p2).rejects.toThrow('Subagent "reviewer" could not start: Model not found: yeti/nope');
       expect(kids).toHaveLength(3);
       const refusal = (await p2.catch((e: unknown) => e)) as Error & { stats: ChildStats };
+      expect(getEventListeners(signal, "abort")).toHaveLength(0);
       expect(refusal.stats.model).toBe("yeti/nope");
 
       // A refusal that is not about the model is never retried, fallback or not.
@@ -1436,6 +1471,26 @@ describe("runChild", () => {
     expect(isStuckToolError(err)).toBe(true);
     expect(isStalledError(err)).toBe(false);
     expect(child.killed).toBe(true);
+  });
+
+  it("gives pi time to clean up detached tools but forces a stuck child even after rejection", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = fakeChild();
+      child.kill = (signal) => {
+        child.killSignals.push(signal ?? "");
+      };
+      const promise = runChild(AGENT, "task", undefined, { timeoutMs: 1000, toolTimeoutMs: 100 }, () => child);
+      child.stdoutEmit(`${toolStartLine("a")}\n`);
+      vi.advanceTimersByTime(100);
+      await expect(promise).rejects.toMatchObject({ stuckTool: true });
+      expect(child.killSignals).toEqual(["SIGTERM"]);
+      vi.advanceTimersByTime(5000);
+      expect(child.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+      child.close(null);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets a tool call that finishes inside the tool timeout pass", async () => {
@@ -1692,6 +1747,18 @@ describe("runChild", () => {
     expect(child.killed).toBe(true);
   });
 
+  it.each(["cancelled", Object.freeze(new Error("cancelled"))])(
+    "accounts for aborts without mutating the reason: %s",
+    async (reason) => {
+      const child = fakeChild();
+      const controller = new AbortController();
+      const promise = runChild(AGENT, "task", undefined, { signal: controller.signal }, () => child);
+      controller.abort(reason);
+      await expect(promise).rejects.toMatchObject({ message: "cancelled", stats: { turns: 0 } });
+      expect(child.killSignals).toEqual(["SIGTERM"]);
+    },
+  );
+
   it("streams updates via onUpdate", async () => {
     const child = fakeChild();
     const updates: string[] = [];
@@ -1812,10 +1879,13 @@ describe("runChild", () => {
         message: { role: "assistant", content: [{ type: "text", text: "partial work" }] },
       }) + "\n",
     );
+    child.stdoutEmit(
+      `${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", content: [] } })}\n`,
+    );
     child.stderrEmit('Error: Model "ghost/model-x" not found.');
     child.close(1);
-    await expect(promise).rejects.toThrow(/exited with code 1/);
     expect(count).toBe(1);
+    await expect(promise).rejects.toThrow(/exited with code 1/);
   });
 
   it("does not retry when stderr names a different model than the one requested", async () => {
@@ -1978,7 +2048,7 @@ describe("child trace (PI_SUBAGENT_TRACE_DIR)", () => {
         kids.shift()!,
       );
       first.stdoutEmit(refusalLine("Model not found: yeti/missing"));
-      // Buffered stdout can still arrive after SIGKILL but before close.
+      // Buffered stdout can still arrive after SIGTERM but before close.
       first.stdoutEmit("late output\n");
       first.close(null);
       backup.stdoutEmit(`${jsonLine("done on backup")}\n`);

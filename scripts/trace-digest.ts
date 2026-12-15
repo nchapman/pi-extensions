@@ -42,7 +42,7 @@ export interface TraceDigest {
   turns: number;
   toolCalls: number;
   perTool: Record<string, number>;
-  /** Same tool + same target, repeated — the signature of a finder that is looping. */
+  /** Repeated calls with the same tool and arguments, labeled for display. */
   repeated: Array<{ key: string; count: number }>;
   steps: Step[];
 }
@@ -66,14 +66,14 @@ export function summarizeArgs(args: unknown): string {
 }
 
 /** Collapse a trace's records into ordered steps. Pure; `records` in file order. */
-export function digestTrace(records: TraceRecord[]): TraceDigest {
+export function digestTrace(records: TraceRecord[], callLimit = Infinity): TraceDigest {
   const header = records.find((r) => r.start)?.start;
   const steps: Step[] = [];
   const open = new Map<string, Extract<Step, { kind: "tool" }>>();
   let turn = 0;
   let toolCalls = 0;
   const perTool: Record<string, number> = {};
-  const seen = new Map<string, number>();
+  const seen = new Map<string, { key: string; count: number }>();
   let buf = "";
 
   const onLine = (line: string, t: number) => {
@@ -85,15 +85,26 @@ export function digestTrace(records: TraceRecord[]): TraceDigest {
     }
     switch (e.type) {
       case "tool_execution_start": {
+        if (toolCalls >= callLimit) break;
         toolCalls++;
         const id = String(e.toolCallId ?? toolCalls);
         const name = String(e.toolName ?? "tool");
         perTool[name] = (perTool[name] ?? 0) + 1;
         const args = summarizeArgs(e.args);
-        // Re-reads are same tool + same target; offsets differ by design on a
-        // paged read, so they count, but a bash command's full text is the key.
-        const key = `${name} ${args}`;
-        seen.set(key, (seen.get(key) ?? 0) + 1);
+        // The display text drops flags and truncates long values. Compare
+        // the actual arguments, independent of JSON object key order.
+        const key = JSON.stringify([name, e.args], (_, value) =>
+          value && typeof value === "object" && !Array.isArray(value)
+            ? Object.fromEntries(
+                Object.keys(value)
+                  .sort()
+                  .map((k) => [k, value[k]]),
+              )
+            : value,
+        );
+        const previous = seen.get(key);
+        if (previous) previous.count++;
+        else seen.set(key, { key: `${name} ${args}`, count: 1 });
         const step: Extract<Step, { kind: "tool" }> = { kind: "tool", turn, t, name, args };
         open.set(id, step);
         // Rendered when it ends so the duration can ride along; keep order by
@@ -168,10 +179,7 @@ export function digestTrace(records: TraceRecord[]): TraceDigest {
     turns: turn,
     toolCalls,
     perTool,
-    repeated: [...seen]
-      .filter(([, count]) => count > 1)
-      .sort((a, b) => b[1] - a[1])
-      .map(([key, count]) => ({ key, count })),
+    repeated: [...seen.values()].filter((r) => r.count > 1).sort((a, b) => b.count - a.count),
     steps,
   };
 }

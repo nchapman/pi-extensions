@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CURRENT_OFF,
-  findingsInTrace,
+  findTrace,
   loopStats,
   scratchCatalog,
   summarize,
@@ -34,22 +34,15 @@ describe("tuner verification", () => {
   });
 });
 
-describe("findingsInTrace", () => {
-  it("counts the final array whether fenced or bare, and takes the last text", () => {
-    const two = [
-      { file: "a.ts", title: "A" },
-      { file: "b.ts", title: "B" },
-    ];
-    expect(
-      findingsInTrace(recs([`${assistant("[]")}\n${assistant("```json\n" + JSON.stringify(two) + "\n```")}\n`])),
-    ).toBe(2);
-    expect(findingsInTrace(recs([`${assistant(JSON.stringify(two.slice(0, 1)))}\n`]))).toBe(1);
-  });
-
-  it("is 0 for no text, a non-array, or unparseable output", () => {
-    expect(findingsInTrace(recs([`${tool("a", {})}\n`]))).toBe(0);
-    expect(findingsInTrace(recs([`${assistant('{"findings":[]}')}\n`]))).toBe(0);
-    expect(findingsInTrace(recs([`${assistant("I found nothing.")}\n`]))).toBe(0);
+describe("findTrace", () => {
+  it("uses the last attempt and rejects missing or ambiguous chunk traces", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tune-"));
+    const backup = join(dir, "2-review-security-a2-123.jsonl");
+    writeFileSync(backup, "");
+    writeFileSync(join(dir, "1-review-security-a1-122.jsonl"), "");
+    expect(findTrace(dir, "security/0")).toBe(backup);
+    expect(() => findTrace(dir, "security/1")).toThrow(/single chunk/);
+    expect(() => findTrace(dir, "tests/0")).toThrow(/Missing trace/);
   });
 });
 
@@ -62,9 +55,30 @@ describe("loopStats", () => {
       `${tool("d", { pattern: "y", path: "src" })}\n${toolEnd("d")}\n`,
       `${assistant("[]")}\n`,
     ]);
-    const s = loopStats(trace as never, "security/0", undefined);
-    expect(s).toMatchObject({ calls: 4, maxRepeat: 3, wasted: 2, selfTerminated: true, findings: 0 });
-    expect(loopStats(trace as never, "security/0", 25).selfTerminated).toBe(false);
+    const run = { label: "security/0", status: "ok" as const, toolCalls: 4, turns: 1, durationMs: 50, findingCount: 2 };
+    expect(loopStats(trace, run)).toMatchObject({
+      calls: 4,
+      maxRepeat: 3,
+      wasted: 2,
+      selfTerminated: true,
+      findings: 2,
+    });
+    expect(loopStats(trace, { ...run, wrappedUpAt: 4 }).selfTerminated).toBe(false);
+    expect(loopStats(trace, { ...run, wrappedUpTurns: 1 }).selfTerminated).toBe(false);
+    expect(() => loopStats([], run)).toThrow(/expected 4/);
+  });
+
+  it("counts a failed batch only through the call that crossed the cap", () => {
+    const trace = recs([[1, 2, 3, 4].map((i) => tool(String(i), { pattern: "x" })).join("\n")]);
+    const run = { label: "security/0", status: "error" as const, toolCalls: 2, turns: 1, durationMs: 50 };
+    expect(loopStats(trace, run)).toMatchObject({ calls: 2, maxRepeat: 2, wasted: 1, answered: false });
+  });
+
+  it("does not count earlier commentary on a failed run as a self-stop", () => {
+    const trace = recs([`${assistant("I'll check this.")}\n`]);
+    const s = loopStats(trace, { label: "correctness/0", status: "error", toolCalls: 0, turns: 1, durationMs: 3 });
+    expect(s.selfTerminated).toBe(false);
+    expect(s.answered).toBe(false);
   });
 
   it("calls a run that died without a final text failed, not self-terminated", () => {
@@ -81,12 +95,15 @@ describe("loopStats", () => {
         },
       })}\n`,
     ]);
-    const s = loopStats(trace as never, "correctness/0", undefined);
+    const s = loopStats(trace, { label: "correctness/0", status: "error", toolCalls: 0, turns: 1, durationMs: 5 });
     expect(s).toMatchObject({ calls: 0, answered: false, selfTerminated: false });
   });
 });
 
 describe("summarize", () => {
+  it("refuses to report a sample with no finders", () => {
+    expect(() => summarize([])).toThrow(/no finders/i);
+  });
   it("averages per finder and totals wasted calls against all calls", () => {
     const s = summarize([
       {
@@ -124,6 +141,7 @@ describe("scratchCatalog", () => {
       source,
       JSON.stringify({
         providers: {
+          other: { models: [{ id: "qwen4-35b-a3b" }] },
           yeti: {
             baseUrl: "http://x/v1",
             models: [

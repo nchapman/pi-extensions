@@ -6,7 +6,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseReviewConfig } from "../extensions/review/config";
-import { parseFindings } from "../extensions/review/findings";
+import type { ChildRunStat } from "../extensions/review/run";
 import { digestTrace, parseTrace } from "./trace-digest";
 
 /** A candidate: the model's base sampling and its `off` override (pi merges
@@ -77,66 +77,31 @@ export interface ChildLoopStats {
   durationMs: number;
 }
 
-/** The finder's final answer: its last non-empty assistant text. Empty when
- *  the child died before writing one — a refused request, a kill — which is
- *  a failed run, not a finder that stopped on its own. */
-export function finalTextInTrace(records: ReturnType<typeof parseTrace>): string {
-  let last = "";
-  let buf = "";
-  const onLine = (line: string) => {
-    try {
-      const e = JSON.parse(line) as {
-        type?: string;
-        message?: { role?: string; content?: Array<{ type?: string; text?: string }> };
-      };
-      if (e.type !== "message_end" || e.message?.role !== "assistant") return;
-      const text = (e.message.content ?? [])
-        .filter((b) => b.type === "text")
-        .map((b) => b.text ?? "")
-        .join("");
-      if (text.trim()) last = text;
-    } catch {
-      // fragment
-    }
-  };
-  for (const r of records) {
-    if (r.chunk === undefined) continue;
-    buf += r.chunk;
-    let nl: number;
-    while ((nl = buf.indexOf("\n")) >= 0) {
-      onLine(buf.slice(0, nl));
-      buf = buf.slice(nl + 1);
-    }
-  }
-  return last;
-}
-
-/** Parse the finder's final JSON array out of its last assistant text. */
-export function findingsInTrace(records: ReturnType<typeof parseTrace>): number {
-  // Let the production parser do what it does in the pipeline: the count a
-  // run reports and the count a finder wrote are then the same number.
-  return parseFindings(finalTextInTrace(records), "trace").length;
-}
-
+// Only exact repeats require the trace. Trust the pipeline for answers,
+// steer outcomes and parsed counts, not text from intermediate tool turns.
 export function loopStats(
   records: ReturnType<typeof parseTrace>,
-  label: string,
-  wrappedUpAt: number | undefined,
+  run: Pick<
+    ChildRunStat,
+    "label" | "status" | "toolCalls" | "turns" | "durationMs" | "wrappedUpAt" | "wrappedUpTurns" | "findingCount"
+  >,
 ): ChildLoopStats {
-  const d = digestTrace(records);
+  // A cap aborts mid-batch, but the trace already contains the whole stdout
+  // chunk. Count repeats only through the call that failed the run.
+  const d = digestTrace(records, run.status === "error" ? run.toolCalls : undefined);
+  if (d.toolCalls !== run.toolCalls)
+    throw new Error(`${run.label}: trace has ${d.toolCalls} calls, expected ${run.toolCalls}`);
+  const answered = run.status === "ok";
   return {
-    label,
-    calls: d.toolCalls,
-    turns: d.turns,
-    maxRepeat: Math.max(0, ...d.repeated.map((r) => r.count)),
+    label: run.label,
+    calls: run.toolCalls,
+    turns: run.turns,
+    maxRepeat: d.repeated[0]?.count ?? 0,
     wasted: d.repeated.reduce((a, r) => a + r.count - 1, 0),
-    // No steer and an answer: it stopped on its own. No answer is a dead run
-    // whatever the steer did — the gateway refusing a sampling value shows
-    // up here as 0 calls in 0s and must not read as the best outcome.
-    answered: finalTextInTrace(records).trim().length > 0,
-    selfTerminated: wrappedUpAt === undefined && finalTextInTrace(records).trim().length > 0,
-    findings: findingsInTrace(records),
-    durationMs: d.durationMs,
+    answered,
+    selfTerminated: answered && run.wrappedUpAt === undefined && run.wrappedUpTurns === undefined,
+    findings: run.findingCount ?? 0,
+    durationMs: run.durationMs,
   };
 }
 
@@ -145,8 +110,7 @@ export function scratchCatalog(candidate: SamplingCandidate, source: string): un
   const catalog = JSON.parse(readFileSync(source, "utf8")) as {
     providers: Record<string, { models: Array<Record<string, unknown> & { id: string }> }>;
   };
-  const models = Object.values(catalog.providers).flatMap((p) => p.models);
-  const model = models.find((m) => m.id === MODEL_ID);
+  const model = catalog.providers.yeti?.models?.find((m) => m.id === MODEL_ID);
   if (!model) throw new Error(`${MODEL_ID} not found in ${source}`);
   model.samplingParams = candidate.base;
   model.samplingParamsByThinkingLevel = { off: candidate.off };
@@ -155,6 +119,7 @@ export function scratchCatalog(candidate: SamplingCandidate, source: string): un
 
 export function summarize(children: ChildLoopStats[]): Record<string, number> {
   const n = children.length;
+  if (!n) throw new Error("No finders ran. Choose a non-empty review target.");
   const sum = (f: (c: ChildLoopStats) => number) => children.reduce((a, c) => a + f(c), 0);
   return {
     finders: n,
@@ -174,11 +139,13 @@ export function summarize(children: ChildLoopStats[]): Record<string, number> {
 }
 
 /** Trace files carry the agent name, not the chunk label; both share the lens. */
-export function findTrace(dir: string, label: string): string | undefined {
-  const lens = label.split("/")[0];
+export function findTrace(dir: string, label: string): string {
+  const [lens, chunk] = label.split("/");
+  if (chunk !== "0") throw new Error("Tuning requires a single chunk. Choose a smaller target.");
   const file = readdirSync(dir)
-    .filter((f) => f.includes(`-${lens}-a1-`))
+    .filter((f) => f.includes(`-review-${lens}-a`) && f.endsWith(".jsonl"))
     .sort()
     .pop();
-  return file ? join(dir, file) : undefined;
+  if (!file) throw new Error(`Missing trace for ${label} in ${dir}`);
+  return join(dir, file);
 }

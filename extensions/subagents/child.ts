@@ -212,7 +212,7 @@ export interface SpawnOptions {
   stdio: ["ignore" | "pipe", "pipe", "pipe"];
   cwd?: string;
   /** Start the child as a process-group leader (POSIX), so one signal to the
-   *  group reaches the tool subprocesses it spawns — see killChildTree. */
+   *  group reaches non-detached tools — see killChildTree. */
   detached?: boolean;
 }
 
@@ -223,13 +223,8 @@ export type SpawnFn = (command: string, args: string[], options: SpawnOptions) =
 export const defaultSpawn: SpawnFn = (command, args, options) =>
   nodeSpawn(command, args, options) as unknown as ChildLike;
 
-/** Kill a child together with every process it spawned. Children run as
- *  process-group leaders (see startAttempt), so one signal to the group also
- *  reaches tool subprocesses — a killed pi would otherwise orphan a runaway
- *  `fd` or a server it started to keep running long after the run was written
- *  off, and the group still exists once the leader is gone. Falls back to the
- *  child alone where no group is left or the platform has none (and for fakes
- *  without a pid). */
+/** Signal the child's process group where available. Detached tools (notably
+ *  pi's bash) have their own group: pi needs SIGTERM to clean those up. */
 export function killChildTree(child: ChildLike, signal: NodeJS.Signals): void {
   const pid = child.pid;
   if (pid !== undefined && process.platform !== "win32") {
@@ -790,10 +785,10 @@ export interface ChildStats {
 export interface ChildRun {
   text: string;
   /** The provider error from the child's last assistant message, present only
-   *  when the child produced no text: pi exits 0 after a failed request, so
+   *  when the child produced no usable answer: pi exits 0 after a failed request, so
    *  without this a text-less child is indistinguishable from a silent one. */
   error?: string;
-  /** The child produced no assistant text at all — `text` is a placeholder.
+  /** The child produced no usable final answer — `text` is a placeholder.
    *  A caller that would read that text as an answer (a finder's "no findings")
    *  must treat the run as failed; `error` names the cause when the provider
    *  gave one. */
@@ -1068,9 +1063,9 @@ export function runChild(
     let completionSettled = false;
     let completionResolve!: (run: ChildRun) => void;
     let completionReject!: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void;
-    // The live child, so the abort listener and the adoption kill switch
-    // always address the current attempt's process.
-    let currentChild: ChildLike | undefined;
+    // Both switches follow the current attempt across model fallback.
+    let terminateCurrent: () => void;
+    let abandonCurrent: () => void;
     // Prefix set when the first attempt fails model resolution, so the
     // eventual result says which model actually ran.
     let fallbackNote = "";
@@ -1104,16 +1099,31 @@ export function runChild(
     const settle = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", onAbort);
       fn();
     };
-    const rejectWith = (err: Error) => {
-      withAccounting(err);
-      reject(err);
+    const rejectWith = (error: Error) => {
+      withAccounting(error);
+      if (adopted) {
+        if (completionSettled) return;
+        completionSettled = true;
+        completionReject(error);
+      } else settle(() => reject(error));
     };
 
     const onAbort = () => {
-      if (currentChild) killChildTree(currentChild, "SIGKILL");
-      settle(() => rejectWith(signal?.reason ?? new Error(`Subagent "${agent.name}" aborted`)));
+      if (settled) return;
+      // A batch may share the same (even frozen or non-Error) reason. Give
+      // each child its own writable error for accounting.
+      const reason = signal?.reason;
+      const message =
+        reason instanceof Error
+          ? reason.message
+          : typeof reason === "string"
+            ? reason
+            : `Subagent "${agent.name}" aborted`;
+      abandonCurrent();
+      rejectWith(new Error(message, { cause: reason }));
     };
 
     const startAttempt = (attemptModel: string | undefined, allowRetry: boolean): void => {
@@ -1150,7 +1160,7 @@ export function runChild(
             : buildChildArgs(agent, task, attemptModel, options.thinking, extensionArgs),
           {
             stdio: rpc ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
-            // Group leader on POSIX: a kill then reaches tool subprocesses too.
+            // Group leader on POSIX: a signal reaches non-detached tools too.
             ...(process.platform === "win32" ? {} : { detached: true }),
             ...(options.cwd ? { cwd: options.cwd } : {}),
           },
@@ -1160,92 +1170,45 @@ export function runChild(
         const wrapped = new Error(
           `Failed to spawn pi for subagent "${agent.name}": ${error instanceof Error ? error.message : String(error)}`,
         );
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          withAccounting(wrapped);
-          completionReject(wrapped);
-          return;
-        }
-        settle(() => rejectWith(wrapped));
+        rejectWith(wrapped);
         return;
       }
-      currentChild = child;
-      // rpc: the task is the first command. An EPIPE here only means the
-      // child died on startup; the close/error path reports that.
       let wrapUpSent = false;
       let abandoned = false;
       let shutdownStarted = false;
       let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
-      const stdin = child.stdin;
-      if (rpc && !stdin) {
-        // Fail fast and explicitly: without the command channel the prompt never
-        // arrives, and the run would otherwise die on the idle watchdog as a
-        // "stall" — the wrong diagnosis for a spawn wiring fault.
-        abandoned = true;
-        killChildTree(child, "SIGKILL");
-        const error = new Error(`Subagent "${agent.name}" could not start: rpc transport requires a piped stdin`);
-        withAccounting(error);
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          completionReject(error);
-          return;
-        }
-        settle(() => rejectWith(error));
-        return;
-      }
       const trace = openTrace(resolveTraceDir(process.env), agent.name, attemptModel, attempts, task, child.pid);
-      if (rpc && stdin) {
-        stdin.on("error", () => {});
-        const prompt = { id: "prompt", type: "prompt", message: task };
-        trace?.command(prompt);
-        stdin.write(`${JSON.stringify(prompt)}\n`);
-      }
+      // TERM lets pi reap tracked, detached bash groups. Escalation belongs to
+      // the process, not the promise: even an abandoned attempt must exit.
+      let forceTimer: ReturnType<typeof setTimeout> | undefined;
+      let closed = false;
+      const terminate = () => {
+        if (closed || forceTimer) return;
+        forceTimer = setTimeout(() => killChildTree(child, "SIGKILL"), RPC_SHUTDOWN_GRACE_MS);
+        forceTimer.unref?.();
+        killChildTree(child, "SIGTERM");
+      };
+      const abandon = () => {
+        abandoned = true;
+        cleanup();
+        terminate();
+      };
+      terminateCurrent = terminate;
+      abandonCurrent = abandon;
       let stdoutBuf = "";
       let stderrBuf = "";
       let lastText = "";
       let lastError = "";
 
-      // Tool-call budget: kill a child that keeps calling tools past its cap.
-      // A reviewer that has not reported after this many calls is exploring
-      // without converging, and its output only arrives at the end, so there
-      // is nothing to salvage — the caller discloses the lens as uncovered.
-      // Unlike a stall this is not transient (a retry repeats the walk), so
-      // the error carries its own marker. Survives adoption like the other
-      // kills; 0/undefined disables.
       const toolTimeoutMs = resolveToolTimeoutMs(options);
       const maxToolCalls = options.maxToolCalls ?? 0;
-      const capToolCalls = () => {
-        if (settled && !adopted) return;
-        killChildTree(child, "SIGKILL");
-        const error = new Error(
-          `Subagent "${agent.name}" exceeded its tool-call budget (cap ${maxToolCalls}, made ${progress.toolCalls}, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
-        ) as Error & { toolCallCap: true };
-        error.toolCallCap = true;
+      // All caps and timeouts survive adoption, but once pi is done the
+      // shutdown grace owns teardown. Never fail a completed run for silence.
+      const failRun = (error: Error) => {
+        if (abandoned || shutdownStarted) return;
+        abandon();
         attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          withAccounting(error);
-          completionReject(error);
-        } else settle(() => rejectWith(error));
-      };
-
-      const capTurns = () => {
-        if (settled && !adopted) return;
-        killChildTree(child, "SIGKILL");
-        const error = new Error(
-          `Subagent "${agent.name}" exceeded its turn budget (cap ${maxTurns}, made ${progress.turns + 1} turns, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
-        ) as Error & { turnCap: true };
-        error.turnCap = true;
-        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          withAccounting(error);
-          completionReject(error);
-        } else settle(() => rejectWith(error));
+        rejectWith(error);
       };
 
       const handleLine = (line: string) => {
@@ -1261,6 +1224,7 @@ export function runChild(
             toolName?: string;
             command?: string;
             success?: boolean;
+            data?: { disposition?: string };
             error?: string;
             assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string; content?: unknown };
             message?: { role?: string; usage?: unknown; content?: unknown; stopReason?: string; errorMessage?: string };
@@ -1270,9 +1234,7 @@ export function runChild(
           // failure, with the cause in hand. The child is alive and idle, so
           // it is killed and its close ignored before the fallback respawn.
           if (rpc && event.type === "response" && event.command === "prompt" && event.success === false) {
-            abandoned = true;
-            killChildTree(child, "SIGKILL");
-            cleanup(); // the abandoned attempt's timers must not outlive it
+            abandon();
             const cause = event.error ?? "prompt refused";
             const retry =
               allowRetry &&
@@ -1289,30 +1251,21 @@ export function runChild(
               startAttempt(options.fallbackModel, false);
               return;
             }
-            const error = new Error(`Subagent "${agent.name}" could not start: ${cause}`);
-            withAccounting(error);
-            if (adopted) {
-              if (completionSettled) return;
-              completionSettled = true;
-              completionReject(error);
-              return;
-            }
-            settle(() => rejectWith(error));
+            rejectWith(new Error(`Subagent "${agent.name}" could not start: ${cause}`));
             return;
           }
-          // rpc: pi outlives its run. `agent_settled` says it will not continue
-          // on its own; close stdin for an orderly shutdown and give it a
-          // short grace before forcing it — the close handler then finishes
-          // the run exactly as in print mode.
-          if (rpc && event.type === "agent_settled" && !shutdownStarted) {
+          // A handled prompt starts no run and will never emit agent_settled.
+          // Either way, EOF asks pi to exit; give it a grace before TERM.
+          const handled =
+            event.type === "response" &&
+            event.command === "prompt" &&
+            event.success === true &&
+            event.data?.disposition === "handled";
+          if (rpc && (event.type === "agent_settled" || handled) && !shutdownStarted && !closed) {
             shutdownStarted = true;
-            child.stdin?.end();
-            shutdownTimer = setTimeout(() => {
-              killChildTree(child, "SIGTERM");
-              shutdownTimer = setTimeout(() => killChildTree(child, "SIGKILL"), RPC_SHUTDOWN_GRACE_MS);
-              shutdownTimer.unref?.();
-            }, RPC_SHUTDOWN_GRACE_MS);
+            shutdownTimer = setTimeout(terminate, RPC_SHUTDOWN_GRACE_MS);
             shutdownTimer.unref?.();
+            child.stdin?.end();
           }
           if (event.type === "tool_execution_start") {
             const callId = event.toolCallId ?? "";
@@ -1320,9 +1273,8 @@ export function runChild(
             toolNames.set(callId, event.toolName ?? "tool");
             progress.toolCalls++;
             progress.activeTools = [...toolNames.values()];
-            // Turns counts finished assistant messages, so a tool starting now
-            // belongs to the next one.
-            const turn = progress.turns + 1;
+            // pi emits assistant message_end before executing that turn's tools.
+            const turn = progress.turns;
             // Wrap-up before the kill: once a budget is spent, tell the child to
             // report what it has. pi delivers the steer at the next turn
             // boundary as a user message — a far stronger stop than a
@@ -1340,8 +1292,17 @@ export function runChild(
             }
             // Past a hard cap the child is exploring, not working: kill on the
             // first call over it so the lens fails in seconds, not minutes.
-            if (maxToolCalls > 0 && progress.toolCalls > maxToolCalls) capToolCalls();
-            if (maxTurns > 0 && turn > maxTurns) capTurns();
+            if (maxToolCalls > 0 && progress.toolCalls > maxToolCalls) {
+              const error = new Error(
+                `Subagent "${agent.name}" exceeded its tool-call budget (cap ${maxToolCalls}, made ${progress.toolCalls}, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
+              );
+              failRun(Object.assign(error, { toolCallCap: true }));
+            } else if (maxTurns > 0 && turn > maxTurns) {
+              const error = new Error(
+                `Subagent "${agent.name}" exceeded its turn budget (cap ${maxTurns}, made ${turn} turns, model ${attemptModel ?? "pi default"}) without finishing — likely exploring without converging`,
+              );
+              failRun(Object.assign(error, { turnCap: true }));
+            }
           } else if (event.type === "tool_execution_end") {
             const callId = event.toolCallId ?? "";
             openToolRuns.delete(callId);
@@ -1382,18 +1343,20 @@ export function runChild(
             if (looksLikeUsage(event.message.usage)) {
               lastUsage = lastUsage ? addUsage(lastUsage, event.message.usage) : event.message.usage;
             }
-            if (event.message.stopReason === "error" && typeof event.message.errorMessage === "string") {
-              lastError = event.message.errorMessage;
-            }
+            // A failed final request invalidates earlier tool commentary as
+            // an answer, not as live progress. A later retry can recover.
+            const failed = event.message.stopReason === "error";
+            lastError = failed && typeof event.message.errorMessage === "string" ? event.message.errorMessage : "";
+            if (failed) lastText = "";
             const text = extractAssistantText(event.message.content);
             if (text) {
-              lastText = text;
+              if (!failed) lastText = text;
               progress.lastText = text.slice(0, PROGRESS_BLOCK_CAP);
               progress.lastTextAt = Date.now();
               // Partials have nowhere to go once the tool result returned (adoption).
               if (!adopted) {
                 onUpdate?.({
-                  content: [{ type: "text", text: lastText }],
+                  content: [{ type: "text", text }],
                   details: { agent: agent.name, status: "running" },
                 });
               }
@@ -1413,6 +1376,7 @@ export function runChild(
       };
 
       child.stdout.on("data", (chunk: Buffer) => {
+        if (abandoned) return;
         trace?.write(chunk.toString());
         lastActivityAt = Date.now();
         progress.lastActivityAt = lastActivityAt;
@@ -1441,19 +1405,7 @@ export function runChild(
       });
 
       const timeout = setTimeout(() => {
-        // A settled agent (rpc) is a complete run; the shutdown grace owns its
-        // teardown from here — a timeout landing inside that window is not one.
-        if (shutdownStarted) return;
-        killChildTree(child, "SIGKILL");
-        const error = new Error(`Subagent "${agent.name}" timed out after ${Math.round(timeoutMs / 1000)}s`);
-        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
-        // The hard timeout survives adoption: a backgrounded child still can't run forever.
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          withAccounting(error);
-          completionReject(error);
-        } else settle(() => rejectWith(error));
+        failRun(new Error(`Subagent "${agent.name}" timed out after ${Math.round(timeoutMs / 1000)}s`));
       }, timeoutMs);
       timeout.unref?.();
 
@@ -1465,41 +1417,19 @@ export function runChild(
       // the hard timeout does; 0 opts out (the option is on by default).
       const idleMs = resolveIdleTimeoutMs(options);
       const stall = () => {
-        if (shutdownStarted) return; // silence while shutting down is expected
-        killChildTree(child, "SIGKILL");
         const silentFor = Math.max(1, Math.round((Date.now() - lastActivityAt) / 1000));
-        const error = new Error(
-          `Subagent "${agent.name}" stalled: no output for ${silentFor}s (request likely dead)`,
-        ) as Error & { stalled: true };
-        error.stalled = true;
-        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          withAccounting(error);
-          completionReject(error);
-        } else settle(() => rejectWith(error));
+        const error = new Error(`Subagent "${agent.name}" stalled: no output for ${silentFor}s (request likely dead)`);
+        failRun(Object.assign(error, { stalled: true }));
       };
-      // A tool run past its cap is a runaway (a search over `/`, a server that
-      // never exits): kill the child — and its tree, the runaway included —
-      // and fail retryably, so the review's second attempt can take another
+      // A runaway tool fails retryably so a second attempt can try another
       // route instead of waiting out the hard timeout.
       const stuckTool = (callId: string) => {
-        if (shutdownStarted) return;
-        killChildTree(child, "SIGKILL");
         const startedAt = openToolRuns.get(callId) ?? Date.now();
         const ranFor = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
         const error = new Error(
           `Subagent "${agent.name}" stuck: tool "${toolNames.get(callId) ?? "tool"}" ran for ${ranFor}s without finishing (runaway search or command)`,
-        ) as Error & { stuckTool: true };
-        error.stuckTool = true;
-        attachPartial(error, progress.lastText, Date.now() - progress.lastTextAt);
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          withAccounting(error);
-          completionReject(error);
-        } else settle(() => rejectWith(error));
+        );
+        failRun(Object.assign(error, { stuckTool: true }));
       };
       // Check often enough to notice promptly, never more than 5s between ticks;
       // unref'd so a forgotten watchdog can't hold the process open.
@@ -1544,9 +1474,7 @@ export function runChild(
               try {
                 id = options.onAdopted!({
                   completion,
-                  kill: () => {
-                    if (currentChild) killChildTree(currentChild, "SIGKILL");
-                  },
+                  kill: () => terminateCurrent(),
                   startedAt,
                   progress: () => formatSubagentProgress(progress, lastUsage),
                 });
@@ -1554,7 +1482,7 @@ export function runChild(
                 // Fence later events out of the completion path, kill the child,
                 // and fail the call — adoption never happened.
                 completionSettled = true;
-                if (currentChild) killChildTree(currentChild, "SIGKILL");
+                abandon();
                 settle(() => reject(error instanceof Error ? error : new Error(String(error))));
                 return;
               }
@@ -1585,17 +1513,6 @@ export function runChild(
         fulfill: (run: ChildRun) => void,
         fail: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void,
       ) => {
-        // The child is gone; anything left in its group is a tool process it
-        // outlived (a backgrounded command, a runaway search) and must not
-        // outlive the run. Real processes only — fakes have no pid, and a
-        // normal exit must not read as a kill on them.
-        if (child.pid !== undefined && process.platform !== "win32") {
-          try {
-            process.kill(-child.pid, "SIGKILL");
-          } catch {
-            // nothing left in the group — the healthy case
-          }
-        }
         if (code === 0)
           fulfill({
             text: fallbackNote + (lastText || "(no output)"),
@@ -1627,6 +1544,19 @@ export function runChild(
       };
 
       child.on("close", (rawCode) => {
+        closed = true;
+        clearTimeout(forceTimer);
+        // The child is gone; anything left in its group is a tool process it
+        // outlived (a backgrounded command, a runaway search) and must not
+        // outlive the run. Real processes only — fakes have no pid, and a
+        // normal exit must not read as a kill on them.
+        if (child.pid !== undefined && process.platform !== "win32") {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            // nothing left in the group — the healthy case
+          }
+        }
         if (abandoned) return;
         // rpc: the agent settled and only the process teardown hung. The grace
         // kill's signal exit must not turn a completed run into a failure —
@@ -1634,12 +1564,13 @@ export function runChild(
         const code = shutdownStarted && rawCode === null ? 0 : rawCode;
         cleanup();
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
+        if (abandoned) return;
         // Model-resolution failure: the child died before any inference —
         // instant, zero tokens. Verified pre-inference three ways before the
         // retry is allowed: stderr names EXACTLY the requested model
         // (escaped, so a coincidental phrase — a nested pi quoting a
         // different id — cannot trigger it), the attempt produced no
-        // assistant text and no usage (a child that did work may have had
+        // assistant text (even earlier commentary) and no usage (work may have had
         // side effects; re-running it would duplicate them), and a model was
         // actually requested (nothing to anchor against otherwise). Retrying
         // on the fallback model is then the availability check done lazily:
@@ -1652,7 +1583,7 @@ export function runChild(
         const resolutionFailure =
           code !== 0 &&
           firstModel !== undefined &&
-          !lastText &&
+          !progress.lastText &&
           !lastUsage &&
           new RegExp(`Model "${escapeRegExp(firstModel)}" not found`).test(stderrBuf);
         if (allowRetry && resolutionFailure && !signal?.aborted && options.fallbackModel !== firstModel) {
@@ -1662,38 +1593,38 @@ export function runChild(
           startAttempt(next, false);
           return;
         }
-        signal?.removeEventListener("abort", onAbort);
         if (adopted) {
           if (completionSettled) return;
           completionSettled = true;
           finishClose(code, completionResolve, completionReject);
           return;
         }
-        settle(() => {
-          if (signal?.aborted) rejectWith(signal.reason ?? new Error(`Subagent "${agent.name}" aborted`));
-          else finishClose(code, resolve, reject);
-        });
+        settle(() => finishClose(code, resolve, reject));
       });
       child.on("error", (error) => {
         if (abandoned) return;
+        abandoned = true;
         cleanup();
-        // The run leaves the retryable state here too — detach like the
-        // close path so a spawn failure can't leak the closure onto the
-        // caller's AbortSignal.
-        signal?.removeEventListener("abort", onAbort);
-        const wrapped = new Error(`Failed to spawn pi for subagent "${agent.name}": ${error.message}`);
-        withAccounting(wrapped);
-        if (adopted) {
-          if (completionSettled) return;
-          completionSettled = true;
-          completionReject(wrapped);
+        rejectWith(new Error(`Failed to spawn pi for subagent "${agent.name}": ${error.message}`));
+      });
+
+      // Subscribe before sending the prompt. An EPIPE only means the child
+      // died on startup; the close/error path reports that.
+      if (rpc) {
+        if (!child.stdin) {
+          abandon();
+          rejectWith(new Error(`Subagent "${agent.name}" could not start: rpc transport requires a piped stdin`));
           return;
         }
-        settle(() => reject(wrapped));
-      });
+        child.stdin.on("error", () => {});
+        const prompt = { id: "prompt", type: "prompt", message: task };
+        trace?.command(prompt);
+        child.stdin.write(`${JSON.stringify(prompt)}\n`);
+      }
     };
 
     startAttempt(firstModel, true);
+    if (settled) return;
     signal?.addEventListener("abort", onAbort, { once: true });
     // A signal aborted before registration never fires the listener — check
     // manually so an already-cancelled turn doesn't leave the child running.

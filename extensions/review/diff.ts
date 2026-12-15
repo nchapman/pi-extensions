@@ -95,21 +95,31 @@ export function syntheticNewFileDiff(p: string, content: string): string {
  * its own chunk; the report discloses sizes.
  */
 export function chunkDiffFiles(files: DiffFile[], maxChars: number): DiffChunk[] {
-  const total = files.reduce((a, f) => a + f.chars, 0);
-  if (files.length === 0) return [];
-  const count = Math.max(1, Math.ceil(total / maxChars));
+  if (!files.length) return [];
+  // Packing from the right gives the minimum number of whole-file chunks
+  // needed by each suffix. A byte total alone can promise slots that don't
+  // fit (6, 5, 8 need three chunks of 10). Both passes are linear.
+  const needed = new Array<number>(files.length);
+  let total = 0;
+  let count = 1;
+  let used = 0;
+  for (let i = files.length - 1; i >= 0; i--) {
+    const size = files[i].chars;
+    if (i < files.length - 1 && used + size > maxChars) {
+      count++;
+      used = 0;
+    }
+    used += size;
+    total += size;
+    needed[i] = count;
+  }
   const target = total / count;
   const chunks: DiffChunk[] = [];
   let current: DiffFile[] = [];
   let currentChars = 0;
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
-    const remaining = files.slice(i).reduce((a, f) => a + f.chars, 0);
-    const slotsLeft = count - chunks.length;
-    // Close early at the even-share target only when the rest still fits in
-    // the slots left; the ceiling stays the hard rule (an oversized file or a
-    // lumpy tail can still yield more chunks than `count`).
-    const atTarget = currentChars + file.chars > target && remaining <= (slotsLeft - 1) * maxChars;
+    const atTarget = currentChars + file.chars > target && needed[i] < count - chunks.length;
     if (current.length > 0 && (atTarget || currentChars + file.chars > maxChars)) {
       chunks.push({ files: current, chars: currentChars });
       current = [];
@@ -128,15 +138,9 @@ export interface DiffSection {
   text: string;
 }
 
-/** Cap a single child task in UTF-8 bytes. On the print transport the task
- *  (prompt + diff + guidelines) travels as one argv argument and Linux
- *  MAX_ARG_STRLEN is 131,072 bytes per execve argument — anything larger
- *  fails to spawn with E2BIG — so this is the hard guarantee under that
- *  limit and chunkChars the soft one. Review children run on the rpc
- *  transport (task on stdin), where argv no longer binds; the envelope stays
- *  as the budget regardless, so chunking does not depend on the transport
- *  and a review with the tool-call budget disabled (`PI_REVIEW_MAX_TOOL_CALLS=0`,
- *  print) still spawns. */
+/** Fixed UTF-8 envelope shared by the diff and attachments. Review sends
+ * tasks over RPC stdin; the same budget also fits Linux's per-argument
+ * limit when a caller explicitly selects print transport. */
 export const TASK_MAX_BYTES = 120_000;
 
 /** Byte-wise character-aligned cut of a single line (surrogate pairs and
