@@ -1495,6 +1495,26 @@ describe("parseFindings", () => {
     expect(parseFindings(`${noise}${JSON.stringify(arr)}`, "l")).toHaveLength(1);
   });
 
+  it("keeps findings with hundreds of bracket pairs in code samples", () => {
+    // Regression: a cap on the number of candidates counted every "[",
+    // the ones inside the real array included, so a large code-heavy set of
+    // findings used it up before the search reached the array's own opening
+    // bracket — and the finder read as having found nothing.
+    const arr = Array.from({ length: 30 }, (_, i) => ({
+      file: `src/${i}.ts`,
+      title: `T${i}`,
+      detail: "x[0] y[1] ".repeat(20), // 1,200 opening brackets across the findings
+    }));
+    expect(parseFindings(ok(arr), "l")).toHaveLength(30);
+  });
+
+  it("bounds rescans of a long run of unclosed brackets", () => {
+    // 200k unbalanced brackets: each candidate walks to the end of the text.
+    // Bounded by characters walked, this returns in well under the test
+    // timeout instead of making 200k walks of up to 200k characters.
+    expect(parseFindings("[".repeat(200_000), "l")).toEqual([]);
+  });
+
   it("labels a stuck-tool kill in the child runs table", () => {
     expect(
       failureKind('Subagent "x" stuck: tool "find" ran for 300s without finishing (runaway search or command)'),
