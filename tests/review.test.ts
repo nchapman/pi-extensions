@@ -45,7 +45,6 @@ import {
   syntheticNewFileDiff,
   trackedSpawn,
   truncateUtf8Bytes,
-  verifierToolCallCap,
   toolCallHardCap,
   turnHardCap,
   TASK_MAX_BYTES,
@@ -108,7 +107,7 @@ const CONFIG = (over: Partial<ReviewConfig> = {}): ReviewConfig => ({
   verifyShards: 1,
   timeoutMs: 60_000,
   idleTimeoutMs: 300_000,
-  maxToolCalls: 50,
+  maxTurns: 50,
   fastToolCalls: 10,
   fastTurns: 6,
   model: undefined,
@@ -285,48 +284,8 @@ function stuckChild(): ChildLike {
   return child as unknown as ChildLike;
 }
 
-/** A child that starts `n` tool calls; with `finalText` it then reports and
- * exits 0, otherwise it waits to be killed — the shape of a finder exploring
- * without converging. For exercising the tool-call budget end to end. */
-function childWithToolCalls(n: number, finalText?: string): ChildLike {
-  const child = new EE() as unknown as { stdout: EE; stderr: EE } & EventEmitter;
-  const stdout = new EE();
-  (child as unknown as { stdout: EE; stderr: EE }).stdout = stdout;
-  (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
-  (child as unknown as { kill: (sig?: string) => void }).kill = () => queueMicrotask(() => child.emit("close", null));
-  queueMicrotask(() => {
-    for (let i = 0; i < n; i++) {
-      const start = JSON.stringify({
-        type: "tool_execution_start",
-        toolCallId: `c${i}`,
-        toolName: "read",
-        args: { path: "f" },
-      });
-      const end = JSON.stringify({
-        type: "tool_execution_end",
-        toolCallId: `c${i}`,
-        toolName: "read",
-        result: { content: [] },
-        isError: false,
-      });
-      stdout.emit("data", Buffer.from(`${start}\n${end}\n`));
-    }
-    if (finalText !== undefined) {
-      const done = JSON.stringify({
-        type: "message_end",
-        message: { role: "assistant", content: [{ type: "text", text: finalText }] },
-      });
-      stdout.emit("data", Buffer.from(`${done}\n`));
-      child.emit("close", 0);
-    }
-  });
-  return child as unknown as ChildLike;
-}
-
-/** A child that runs `n` tool-bearing turns — one call per turn, each following
- *  the assistant message_end that requested it — then reports `finalText` and exits 0, or waits
- *  to be killed. For exercising the turn budget end to end. */
-function childWithTurns(n: number, finalText?: string): ChildLike {
+/** A child emitting tool-bearing turns in RPC order, then an optional answer. */
+function childWithTurns(n: number, finalText?: string, callsPerTurn = 1): ChildLike {
   const child = new EE() as unknown as { stdout: EE; stderr: EE } & EventEmitter;
   const stdout = new EE();
   (child as unknown as { stdout: EE; stderr: EE }).stdout = stdout;
@@ -336,8 +295,13 @@ function childWithTurns(n: number, finalText?: string): ChildLike {
     for (let i = 0; i < n; i++) {
       const lines = [
         { type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [] } },
-        { type: "tool_execution_start", toolCallId: `c${i}`, toolName: "read", args: { path: "f" } },
-        { type: "tool_execution_end", toolCallId: `c${i}`, toolName: "read", result: { content: [] }, isError: false },
+        ...Array.from({ length: callsPerTurn }, (_, j) => {
+          const toolCallId = `c${i}-${j}`;
+          return [
+            { type: "tool_execution_start", toolCallId, toolName: "read", args: { path: "f" } },
+            { type: "tool_execution_end", toolCallId, toolName: "read", result: { content: [] }, isError: false },
+          ];
+        }).flat(),
         { type: "turn_end", message: { role: "assistant", content: [] } },
       ];
       stdout.emit("data", Buffer.from(`${lines.map((l) => JSON.stringify(l)).join("\n")}\n`));
@@ -782,11 +746,12 @@ describe("parseReviewConfig", () => {
     expect(c.maxChildren).toBe(8);
     expect(c.concurrency).toBe(4); // a slot claim on a shared endpoint, not a speed knob (bench: flat 2–4/replica)
     expect(c.verifyShards).toBe(1); // one verifier: sharding is opt-in
-    expect(c.model).toBe("yeti/qwen4-35b-a3b"); // template-default thinking: `:off` never converges
+    expect(c.model).toBe("opencode-go/muse-spark-1.3-contributor:minimal");
     expect(c.checkCmd).toBe("");
     expect(c.persist).toBe(true);
     expect(c.idleTimeoutMs).toBe(5 * 60_000);
-    expect(c.maxToolCalls).toBe(25); // same findings as 50 on half the tokens; a load knob, not a speed knob
+    expect(c.maxTurns).toBe(50);
+    expect(c.timeoutMs).toBe(20 * 60_000);
     // Fast mode bounds latency too: a finder still calling tools in its 6th turn
     // is steered, so it answers by turn 7.
     expect(c.fastToolCalls).toBe(10);
@@ -821,11 +786,11 @@ describe("parseReviewConfig", () => {
     expect(parseReviewConfig({ PI_REVIEW_VERIFY_SHARDS: "banana" }).verifyShards).toBe(1);
     expect(c.timeoutMs).toBe(10_000); // clamped to min
     expect(c.idleTimeoutMs).toBe(10_000); // clamped to min
-    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "10" }).maxToolCalls).toBe(10);
-    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "0" }).maxToolCalls).toBe(0); // numeric zero disables
-    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "banana" }).maxToolCalls).toBe(25);
-    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "999" }).maxToolCalls).toBe(500); // clamped to max
-    expect(parseReviewConfig({ PI_REVIEW_MAX_TOOL_CALLS: "" }).maxToolCalls).toBe(25); // blank is unset, not 0
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TURNS: "10" }).maxTurns).toBe(10);
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TURNS: "0" }).maxTurns).toBe(0);
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TURNS: "banana" }).maxTurns).toBe(50);
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TURNS: "999" }).maxTurns).toBe(200);
+    expect(parseReviewConfig({ PI_REVIEW_MAX_TURNS: "" }).maxTurns).toBe(50);
     expect(parseReviewConfig({ PI_REVIEW_FAST_TOOL_CALLS: "3" }).fastToolCalls).toBe(3);
     expect(parseReviewConfig({ PI_REVIEW_FAST_TOOL_CALLS: "banana" }).fastToolCalls).toBe(10);
     expect(parseReviewConfig({ PI_REVIEW_FAST_TURNS: "0" }).fastTurns).toBe(0); // 0 disables the turn budget
@@ -1670,19 +1635,6 @@ describe("selectCandidateFiles", () => {
   });
 });
 
-describe("verifierToolCallCap", () => {
-  it("scales with the candidate count, never below the finder cap", () => {
-    expect(verifierToolCallCap(50, 3)).toBe(50); // floor: small bundles get the finder budget
-    expect(verifierToolCallCap(50, 10)).toBe(50);
-    expect(verifierToolCallCap(50, 25)).toBe(125); // 5 calls per candidate once that exceeds the floor
-    expect(verifierToolCallCap(3, 2)).toBe(10);
-  });
-
-  it("keeps 0 as disabled", () => {
-    expect(verifierToolCallCap(0, 25)).toBe(0);
-  });
-});
-
 describe("toolCallHardCap", () => {
   it("sits 1.6× behind the wrap-up threshold, never less than 10 above it", () => {
     expect(toolCallHardCap(50)).toBe(80);
@@ -1699,7 +1651,7 @@ describe("toolCallHardCap", () => {
 describe("turnHardCap", () => {
   it("allows four more tool-bearing turns behind the turn budget, and keeps 0 disabled", () => {
     expect(turnHardCap(6)).toBe(10);
-    expect(turnHardCap(30)).toBe(34);
+    expect(turnHardCap(50)).toBe(54);
     expect(turnHardCap(0)).toBe(0);
   });
 });
@@ -2029,7 +1981,7 @@ describe("child run stats", () => {
       target: "uncommitted changes",
       notes: ["finder robustness/0: died"],
     };
-    const config = CONFIG({ maxToolCalls: 50 });
+    const config = CONFIG({ maxTurns: 50 });
     const file = buildStatsFile(result, config, "call-1");
     expect(file).toMatchObject({
       callId: "call-1",
@@ -3476,7 +3428,7 @@ describe("runReview", () => {
     expect(openResult.findingCount).toBe(1);
   });
 
-  it("steers a finder to wrap up at its tool-call budget and keeps what it reports", async () => {
+  it("steers a full finder at turn 50 and keeps its report after four more tool turns", async () => {
     const git = gitFor([
       { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
       {
@@ -3492,8 +3444,8 @@ describe("runReview", () => {
     const spawn = spawnRouting(
       (task) =>
         task.includes("Correctness and logic")
-          ? childWithToolCalls(
-              12,
+          ? childWithTurns(
+              54,
               '```json\n[{"file":"src/a.ts","line":2,"severity":"important","title":"Bug","detail":"D"}]\n```',
             )
           : childWithMessage("[]"),
@@ -3501,7 +3453,7 @@ describe("runReview", () => {
     );
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG({ verify: false, maxToolCalls: 10 }),
+      config: parseReviewConfig({ PI_REVIEW_STATE: "0", PI_REVIEW_VERIFY: "0" }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn }) as never,
     });
@@ -3514,15 +3466,17 @@ describe("runReview", () => {
     expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
     expect(result.coverage.lensGaps).toEqual([]);
     const wrapped = result.childRuns.find((c) => c.label === "correctness/0")!;
-    expect(wrapped).toMatchObject({ role: "finder", status: "ok", toolCalls: 12, wrappedUpAt: 10 });
-    expect(result.childRuns.filter((c) => c.wrappedUpAt !== undefined)).toHaveLength(1);
+    expect(wrapped).toMatchObject({ role: "finder", status: "ok", toolCalls: 54, turns: 55, wrappedUpTurns: 50 });
+    expect(result.childRuns.filter((c) => c.wrappedUpTurns !== undefined)).toHaveLength(1);
+    expect(wrapped.wrappedUpAt).toBeUndefined();
     expect(result.report).toMatch(
-      /\| finder correctness\/0 \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 calls \|/,
+      /\| finder correctness\/0 \| [^|]+ \| 54 \| 55 \| \d+s \| — \| 0 \| ok, wrapped at turn 50 \|/,
     );
     // Steering needs the rpc transport: the task travels on stdin, not argv.
     expect(argss).toHaveLength(4);
     for (const args of argss) {
       expect(args.slice(0, 2)).toEqual(["--mode", "rpc"]);
+      expect(args[args.indexOf("--model") + 1]).toBe("opencode-go/muse-spark-1.3-contributor:minimal");
       expect(args).not.toContain("-p");
       expect(args).not.toContain("--");
     }
@@ -3541,20 +3495,19 @@ describe("runReview", () => {
     // The correctness finder keeps opening files past the steer (the
     // dependency-walk shape); the other lenses finish normally.
     const spawn = spawnRouting((task) =>
-      task.includes("Correctness and logic") ? childWithToolCalls(60) : childWithMessage("[]"),
+      task.includes("Correctness and logic") ? childWithTurns(55, "[]") : childWithMessage("[]"),
     );
     const notes: string[] = [];
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG({ verify: false, maxToolCalls: 10 }),
+      config: parseReviewConfig({ PI_REVIEW_STATE: "0", PI_REVIEW_VERIFY: "0" }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn, notify: (m: string) => notes.push(m) }) as never,
     });
-    // Steered first (once, at 10), then killed at the fail-safe (1.6× = 20)
-    // on the first call over it; one attempt only — a cap kill is not a stall.
+    // A final answer on turn 55 is fine, another tool call is not.
     expect(spawn.steers).toHaveLength(1);
     expect(spawn.tasks.filter((t) => t.includes("Correctness and logic"))).toHaveLength(1);
-    expect(result.coverage.errors.some((e) => e.includes("tool-call budget (cap 20, made 21"))).toBe(true);
+    expect(result.coverage.errors.some((e) => e.includes("turn budget (cap 54, made 55 turns"))).toBe(true);
     expect(result.coverage.lensCoverage[0]).not.toContain("correctness");
     // the agent-facing summary names the missing lens, not just "1 error(s)"
     expect(result.coverage.lensGaps).toEqual(["correctness/0"]);
@@ -3565,12 +3518,11 @@ describe("runReview", () => {
     // tabulates; the summary stays lean.
     expect(result.childRuns).toHaveLength(4);
     const capped = result.childRuns.find((c) => c.label === "correctness/0")!;
-    expect(capped).toMatchObject({ role: "finder", status: "error", toolCalls: 21, attempts: 1, wrappedUpAt: 10 });
-    expect(capped.error).toContain("tool-call budget (cap 20, made 21");
+    expect(capped).toMatchObject({ role: "finder", status: "error", turns: 55, attempts: 1, wrappedUpTurns: 50 });
     expect(result.childRuns.filter((c) => c.status === "ok")).toHaveLength(3);
     expect(result.report).toContain("## Child runs");
     expect(result.report).toMatch(
-      /\| finder correctness\/0 \| [^|]+ \| 21 \| \d+ \| \d+s \| — \| 0 \| tool-call cap, wrapped at 10 calls \|/,
+      /\| finder correctness\/0 \| [^|]+ \| 55 \| 55 \| \d+s \| — \| 0 \| turn cap, wrapped at turn 50 \|/,
     );
     expect(summarizeForTool(result)).not.toContain("Child runs");
   });
@@ -3611,7 +3563,7 @@ describe("runReview", () => {
 
     it("fast mode's call budget is its own: 10 calls steer, 20 kill", async () => {
       const spawn = spawnRouting((task) =>
-        task.includes("Correctness and logic") ? childWithToolCalls(12, finding) : childWithMessage("[]"),
+        task.includes("Correctness and logic") ? childWithTurns(1, finding, 12) : childWithMessage("[]"),
       );
       const result = await runReview({
         cwd: "/repo",
@@ -3628,7 +3580,7 @@ describe("runReview", () => {
       });
 
       const ignoring = spawnRouting((task) =>
-        task.includes("Correctness and logic") ? childWithToolCalls(30) : childWithMessage("[]"),
+        task.includes("Correctness and logic") ? childWithTurns(1, undefined, 30) : childWithMessage("[]"),
       );
       const killed = await runReview({
         cwd: "/repo",
@@ -3666,9 +3618,23 @@ describe("runReview", () => {
       );
     });
 
-    it("full mode has no turn budget: a 12-turn finder under the call budget runs untouched", async () => {
+    it("disabling the full turn budget disables both steering and hard stops", async () => {
       const spawn = spawnRouting((task) =>
-        task.includes("Correctness and logic") ? childWithTurns(12, finding) : childWithMessage("[]"),
+        task.includes("Correctness and logic") ? childWithTurns(55, finding) : childWithMessage("[]"),
+      );
+      const result = await runReview({
+        cwd: "/repo",
+        config: parseReviewConfig({ PI_REVIEW_MAX_TURNS: "0", PI_REVIEW_VERIFY: "0", PI_REVIEW_STATE: "0" }),
+        target: { kind: "uncommitted" },
+        deps: emptyDeps({ git: git(), spawnFn: spawn }) as never,
+      });
+      expect(spawn.steers).toEqual([]);
+      expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
+    });
+
+    it("full mode allows batched calls without a separate tool-call limit", async () => {
+      const spawn = spawnRouting((task) =>
+        task.includes("Correctness and logic") ? childWithTurns(12, finding, 5) : childWithMessage("[]"),
       );
       const result = await runReview({
         cwd: "/repo",
@@ -3679,9 +3645,9 @@ describe("runReview", () => {
       expect(spawn.steers).toEqual([]);
       expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
       const correctness = result.childRuns.find((c) => c.label === "correctness/0")!;
-      expect(correctness).toMatchObject({ status: "ok", turns: 13, toolCalls: 12 });
+      expect(correctness).toMatchObject({ status: "ok", turns: 13, toolCalls: 60 });
       expect(correctness.wrappedUpTurns).toBeUndefined();
-      expect(result.report).toMatch(/\| finder correctness\/0 \| [^|]+ \| 12 \| 13 \| \d+s \| — \| 0 \| ok \|/);
+      expect(result.report).toMatch(/\| finder correctness\/0 \| [^|]+ \| 60 \| 13 \| \d+s \| — \| 0 \| ok \|/);
     });
   });
 
@@ -4281,47 +4247,29 @@ describe("runReview", () => {
     expect(result.report).toContain("guard prevents b");
   });
 
-  it("scales the verifier's tool-call budget with the candidate count", async () => {
-    const diff = ["a", "b"]
-      .map((n) =>
-        [
-          `diff --git a/src/${n}.ts b/src/${n}.ts`,
-          `--- a/src/${n}.ts`,
-          `+++ b/src/${n}.ts`,
-          "@@ -1,1 +1,1 @@",
-          `-old${n}`,
-          `+new${n}`,
-        ].join("\n"),
-      )
-      .join("\n");
-    // Finder cap 3, two candidates → the verifier may make 10 calls. It makes
-    // 6 — over the finder cap, under its own — and must finish, not be killed.
+  it("uses the same default turn limit for verification and keeps candidates on a hard stop", async () => {
     const spawn = spawnRouting((task) => {
-      if (task.includes("Correctness and logic"))
-        return childWithMessage(
-          '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
-        );
-      if (task.startsWith("# Verify"))
-        return childWithToolCalls(
-          6,
-          '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"},{"id":2,"verdict":"confirmed","reason":"traced b"}]\n```',
-        );
+      if (task.includes("Correctness and logic")) return childWithMessage('[{"file":"src/a.ts","title":"Bug"}]');
+      if (task.startsWith("# Verify")) return childWithTurns(55, "[]");
       return childWithMessage("[]");
     });
-    const git = gitFor([
-      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
-      { match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD", result: { code: 0, stdout: diff, stderr: "" } },
-      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
-    ]);
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG({ maxToolCalls: 3 }),
-      target: { kind: "uncommitted" },
-      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+      config: parseReviewConfig({ PI_REVIEW_STATE: "0" }),
+      target: { kind: "default" },
+      provided: { sections: [{ label: "fixture", text: SAMPLE_DIFF }], repoRoot: "/repo", targetLabel: "fixture" },
+      deps: emptyDeps({ spawnFn: spawn }) as never,
     });
-    expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
-    expect(result.report).not.toContain("tool-call budget");
-    expect(result.report).not.toContain("Verification stage failed");
+    expect(result.childRuns.find((c) => c.role === "verifier")).toMatchObject({
+      model: "opencode-go/muse-spark-1.3-contributor:minimal",
+      status: "error",
+      wrappedUpTurns: 50,
+      turns: 55,
+      attempts: 1,
+    });
+    expect(result.coverage.errors[0]).toContain("turn budget (cap 54, made 55 turns");
+    expect(result.unverified).toBe(true);
+    expect(result.findings.map((f) => f.title)).toEqual(["Bug"]);
   });
 
   it("steers the verifier to wrap up at its budget; unchecked candidates surface as unverified, not lost", async () => {
@@ -4337,15 +4285,14 @@ describe("runReview", () => {
         ].join("\n"),
       )
       .join("\n");
-    // Finder cap 3, two candidates → the verifier's budget is 10. It spends
-    // it re-tracing candidate 1 and, steered, reports that one verdict only.
+    // A verifier uses the configured turn threshold regardless of candidate count.
     const spawn = spawnRouting((task) => {
       if (task.includes("Correctness and logic"))
         return childWithMessage(
           '```json\n[{"file":"src/a.ts","line":2,"severity":"critical","title":"A","detail":"D"},{"file":"src/b.ts","line":2,"severity":"important","title":"B","detail":"D"}]\n```',
         );
       if (task.startsWith("# Verify"))
-        return childWithToolCalls(12, '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```');
+        return childWithTurns(12, '```json\n[{"id":1,"verdict":"confirmed","reason":"traced a"}]\n```');
       return childWithMessage("[]");
     });
     const git = gitFor([
@@ -4355,7 +4302,7 @@ describe("runReview", () => {
     ]);
     const result = await runReview({
       cwd: "/repo",
-      config: CONFIG({ maxToolCalls: 3 }),
+      config: CONFIG({ maxTurns: 10 }),
       target: { kind: "uncommitted" },
       deps: emptyDeps({ git, spawnFn: spawn }) as never,
     });
@@ -4367,7 +4314,7 @@ describe("runReview", () => {
     expect(result.findings.map((f) => f.title)).toEqual(["A", "B"]);
     expect(result.coverage.errors).toContain("verifier returned 1 of 2 verdict(s); 1 candidate(s) left unverified");
     expect(result.report).toMatch(
-      /\| verifier verifier \| [^|]+ \| 12 \| \d+ \| \d+s \| — \| 0 \| ok, wrapped at 10 calls \|/,
+      /\| verifier verifier \| [^|]+ \| 12 \| 13 \| \d+s \| — \| 0 \| ok, wrapped at turn 10 \|/,
     );
     expect(result.report).not.toContain("tool-call budget");
   });

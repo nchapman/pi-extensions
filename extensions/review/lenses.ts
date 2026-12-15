@@ -47,12 +47,8 @@ export const FINDER_LENSES: Lens[] = [
 /** Evidence discipline shared by finder and verifier — GitHub's transplant:
  * ask, narrow, read, decide. Only the rules that apply to both; each agent
  * adds its own deciding rules so neither inherits the other's objective.
- * There is deliberately no dependency boundary here. The finders that once
- * walked a host package's dist tree for 87% of their calls were running with
- * thinking off (see TURN_ECONOMY_RULES); with thinking on they do not, and a
- * rule would only forbid the legitimate "what does the host actually do
- * here" read that reviews of this repo's own extensions need. The tool-call
- * cap (config.maxToolCalls) is the net for a finder that does not converge. */
+ * Allow targeted dependency reads to check host behavior. The turn budget
+ * is a backstop for unbounded exploration, not a reason to forbid evidence. */
 const EVIDENCE_RULES = `## Evidence discipline
 
 Start from the diff. Form specific review questions (Where is this called? Is this key used elsewhere? What happens on the failure path?). Then gather the narrowest evidence that answers each question.

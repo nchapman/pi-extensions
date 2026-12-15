@@ -104,7 +104,7 @@
  *   re-raise resolved ones unless the code reintroduces them; priors carry
  *   only for the same review target, and the state file itself is excluded
  *   from review so it never becomes reviewable diff.
- * - Everything bounded: per-child timeout, idle watchdog, tool-call budget,
+ * - Everything bounded: per-child timeout, idle watchdog, turn budget,
  *   child cap, chunk char budget, per-file untracked budget, findings cap,
  *   prior-findings char budget.
  */

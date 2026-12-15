@@ -146,12 +146,8 @@ export function defaultShell(cwd: string): (command: string) => Promise<string |
     });
 }
 
-/** One review child as it actually ran — the report's per-child row and the
- *  stats sidecar. `thinkingChars` is the thinking signal: zero from a model
- *  that can think means it ran with thinking off, the configuration behind the
- *  Dec 13 slowdown (every run pinned at the timeout, 55M–559M tokens) and
- *  visible in no artifact at the time. Counted from the stream, because the
- *  yeti gateway reports no reasoning split in usage. */
+/** Per-child report row and stats sidecar. Thinking characters count only
+ * visible thinking blocks; a provider can bill reasoning without emitting any. */
 export interface ChildRunStat extends ChildStats {
   role: "finder" | "verifier";
   /** `lens/chunk` for finders (`correctness/0`); `verifier`, or `i/n` for a verifier shard. */
@@ -220,9 +216,7 @@ export function formatCount(n: number): string {
 
 /** The report's per-child table. On disk only — the agent-facing summary
  *  stays compact — so a row per child costs the reader, not the parent's
- *  context. Thinking chars get a column because zero is the signal that the
- *  model was not thinking (usage's reasoning split is not shown: on this
- *  gateway it is always 0, so it would read a healthy run as broken). */
+ *  context. The stats sidecar also retains the provider's usage breakdown. */
 export function renderChildRuns(runs: ChildRunStat[]): string[] {
   if (runs.length === 0) return [];
   const rows = runs.map((r) => {
@@ -712,21 +706,6 @@ const STATE_MAX_BYTES = 1_000_000;
  * named in the skipped note) — the read itself is bounded and cheap. */
 const ATTACH_MAX_BYTES = 4_000_000;
 
-/** Tool calls a verifier may spend per candidate on top of the finder floor —
- * see verifierToolCallCap. */
-const VERIFY_CALLS_PER_CANDIDATE = 5;
-
-/** The verifier's tool-call budget. A finder gets maxToolCalls for one lens,
- * but since sharding became opt-in one verifier re-traces every candidate,
- * and a finder-sized cap on a 25-candidate bundle would fail the whole stage
- * open — the one thing Stage 2 exists to prevent. So the budget scales with
- * the candidate count and never drops below the finder cap; 0 (disabled)
- * stays 0. Pure so tests pin the scaling. */
-export function verifierToolCallCap(maxToolCalls: number, candidateCount: number): number {
-  if (maxToolCalls <= 0) return 0;
-  return Math.max(maxToolCalls, candidateCount * VERIFY_CALLS_PER_CANDIDATE);
-}
-
 /** The fail-safe behind a wrap-up threshold: the tool-call count at which a
  *  child is killed and lost. The wrap-up steer lands at the next turn boundary
  *  and a compliant child needs one more turn to answer; the margin covers a
@@ -746,15 +725,32 @@ export function turnHardCap(wrapUpTurns: number): number {
   return wrapUpTurns <= 0 ? 0 : wrapUpTurns + 4;
 }
 
-/** Steering text once a child has spent its tool-call budget. Restates the
+/** Steering text once a child has spent its exploration budget. Restates the
  *  output contract so the child emits it rather than an apology, and says to
  *  omit what it did not establish: an unconfirmed finding is noise, an
  *  unchecked candidate surfaces as unverified (applyVerdicts), and both are
  *  better than a child killed at the cap with everything lost. */
 const FINDER_WRAP_UP =
-  "Tool-call budget reached. Stop exploring now and do not call any more tools. Write your final answer immediately: the JSON array of findings you have confirmed evidence for so far, in the required format. Omit anything you could not confirm.";
+  "Review budget reached. Stop exploring now and do not call any more tools. Write your final answer immediately: the JSON array of findings you have confirmed evidence for so far, in the required format. Omit anything you could not confirm.";
 const VERIFIER_WRAP_UP =
-  "Tool-call budget reached. Stop now and do not call any more tools. Write your final answer immediately: the JSON array of verdicts for the candidates you have checked so far, in the required format. Omit candidates you have not checked.";
+  "Review budget reached. Stop now and do not call any more tools. Write your final answer immediately: the JSON array of verdicts for the candidates you have checked so far, in the required format. Omit candidates you have not checked.";
+
+/** Keep live reviews and replayed verification on the same limits. Only
+ * fast finders have a call budget; full reviews allow any batch size. */
+export function reviewChildLimits(config: ReviewConfig, role: ChildRunStat["role"]) {
+  const fast = role === "finder" && config.mode === "fast";
+  const wrapUpTurns = fast ? config.fastTurns : config.maxTurns;
+  const wrapUpAt = fast ? config.fastToolCalls : 0;
+  return {
+    timeoutMs: config.timeoutMs,
+    idleTimeoutMs: config.idleTimeoutMs,
+    wrapUpTurns,
+    maxTurns: turnHardCap(wrapUpTurns),
+    wrapUpAt,
+    maxToolCalls: toolCallHardCap(wrapUpAt),
+    wrapUpMessage: role === "finder" ? FINDER_WRAP_UP : VERIFIER_WRAP_UP,
+  };
+}
 
 /** The changed files a verifier's candidates actually name, in diff order.
  * Scoping the verifier's diff to these (instead of every changed file) keeps
@@ -1272,11 +1268,6 @@ export async function runReview(opts: {
   const lensIds = activeLenses.map((l) => l.id);
   const lenses = new Map(activeLenses.map((l) => [l.id, l]));
   const runs = planFinderRuns(chunks.length, lensIds, config.maxChildren);
-  // Finder budgets per mode. Full bounds load (tool calls); fast also bounds
-  // latency (turns — each is a full generation), because a quick pass is only
-  // quick if its children stop early. See ReviewConfig.fastTurns.
-  const finderCalls = fast ? config.fastToolCalls : config.maxToolCalls;
-  const finderTurns = fast ? config.fastTurns : 0;
   // Pre-flight abort check: an already-cancelled review spawns nothing.
   if (signal?.aborted) throw new Error("review aborted");
   deps.notify(
@@ -1319,13 +1310,7 @@ export async function runReview(opts: {
           // Finders explore the reviewed repo: children run at its root (not
           // the session cwd) so diff paths — repo-root-relative — resolve.
           {
-            timeoutMs: config.timeoutMs,
-            idleTimeoutMs: config.idleTimeoutMs,
-            maxToolCalls: toolCallHardCap(finderCalls),
-            wrapUpAt: finderCalls,
-            wrapUpTurns: finderTurns,
-            maxTurns: turnHardCap(finderTurns),
-            wrapUpMessage: FINDER_WRAP_UP,
+            ...reviewChildLimits(config, "finder"),
             signal,
             cwd: repoRoot,
             fallbackModel: plan.fallbackModel,
@@ -1461,18 +1446,13 @@ export async function runReview(opts: {
           shard.files,
         );
         const label = sharded ? `verifier ${shardLabel(i)}` : "verifier";
-        const wrapUpAt = verifierToolCallCap(config.maxToolCalls, shard.entries.length);
         return withStallRetry({ label, notify: deps.notify, signal }, () =>
           runChild(
             vAgent,
             task,
             vPlan.model,
             {
-              timeoutMs: config.timeoutMs,
-              idleTimeoutMs: config.idleTimeoutMs,
-              maxToolCalls: toolCallHardCap(wrapUpAt),
-              wrapUpAt,
-              wrapUpMessage: VERIFIER_WRAP_UP,
+              ...reviewChildLimits(config, "verifier"),
               signal,
               cwd: repoRoot,
               fallbackModel: vPlan.fallbackModel,

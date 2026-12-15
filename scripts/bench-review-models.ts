@@ -26,7 +26,6 @@ const DEFAULT_MODELS = [
   "opencode-go/mimo-v2.6-flash",
   DEFAULT_REVIEW_MODEL,
   "opencode-go/muse-spark-1.2-contributor",
-  "opencode-go/muse-spark-1.3-contributor",
   "opencode-go/glm-5.3-flash",
   "opencode-go/qwen3.8-flash",
 ];
@@ -60,14 +59,13 @@ describe("review finder latency benchmark", () => {
     );
 
     console.log(`\n# Finder latency bench — ${commit} (${(diff.length / 1024).toFixed(1)}KB diff), correctness lens\n`);
-    const rows: string[] = ["| model | thinking | wall | tokens in/out | notes |", "|---|---|---|---|---|"];
-    for (const model of models) {
+    const rows: string[] = ["| model | requested thinking | wall | tokens in/out | notes |", "|---|---|---|---|---|"];
+    for (const configured of models) {
+      // The arm supplies the level. Strip any configured suffix from both
+      // the request and the row label so they never disagree.
+      const model = configured.replace(/:[a-z]+$/, "");
       for (const arm of thinkingArms) {
-        // DEFAULT_REVIEW_MODEL may already carry a :thinking suffix — strip it
-        // before composing an arm so "off" never produces model:off:off and
-        // "default" always means the un-suffixed endpoint default.
-        const base = model.replace(/:[a-z]+$/, "");
-        const childModel = arm === "default" ? base : `${base}:${arm}`;
+        const childModel = arm === "default" ? model : `${model}:${arm}`;
         const t0 = Date.now();
         try {
           const result = await runChild(agent, task, childModel, { timeoutMs: 6 * 60_000, idleTimeoutMs: 2 * 60_000 });

@@ -13,9 +13,8 @@ import path from "node:path";
 // Config
 // ---------------------------------------------------------------------------
 
-/** Leave thinking to pi unless the caller selects a level via the model
- * suffix. Explicit `:off` often led to repeated tool calls in local trials. */
-export const DEFAULT_REVIEW_MODEL = "yeti/qwen4-35b-a3b";
+/** Muse's lowest supported level on OpenCode Go is minimal, not off. */
+export const DEFAULT_REVIEW_MODEL = "opencode-go/muse-spark-1.3-contributor:minimal";
 
 /** Review assurance level. `full` (default; `thorough` is accepted as its
  * former name) is the full four-lens find → adversarial verify → report
@@ -45,14 +44,7 @@ export interface ReviewConfig {
   chunkChars: number;
   /** Cap on total finder children per review. */
   maxChildren: number;
-  /** Children in flight at once — the finder pool width, and the cap on
-   * verifier shards in flight (Stage 2 splits candidates by file into up to
-   * `verifyShards` pieces). A slot claim on the endpoint, not a speed knob:
-   * on the yeti pair (2 replicas × 262K) throughput measured flat from 2 to
-   * 4 children per replica while wall time swung ±40% with the model's
-   * exploration, and 1 per replica underfed (bench on one diff: c2 298s,
-   * c4 216–267s, c8 220–270s). 4 keeps each replica in spec-decode batch and
-   * leaves the other half of the endpoint to other agents. */
+  /** Maximum concurrent finder children or verifier shards. */
   concurrency: number;
   /** Verifier shards Stage 2 splits the candidates into (1–16). Default 1:
    * a single verifier. Each shard is a whole child that pays the same fixed
@@ -69,16 +61,10 @@ export interface ReviewConfig {
    * detector). Tool executions are exempt (see RunChildOptions.idleTimeoutMs).
    * 0 disables the watchdog. */
   idleTimeoutMs: number;
-  /** Tool-call budget per child: the count at which a finder or verifier is
-   * steered to wrap up — stop exploring, report what it has established —
-   * instead of being killed and lost. The steer (a user message at its next
-   * turn boundary) restates the output contract and says to omit what it
-   * could not confirm, so a wrapped-up finder yields only confirmed findings
-   * and a wrapped-up verifier leaves the rest disclosed as unverified. The
-   * kill stays behind it as a fail-safe at `toolCallHardCap` of this (1.6×,
-   * at least +10): a child that ignores the steer still fails in seconds,
-   * not minutes. 0 disables both tool-call limits, not the RPC transport. */
-  maxToolCalls: number;
+  /** Full-mode wrap-up threshold per finder or verifier. Count tool-bearing
+   * turns, not individual calls: batching reads shouldn't use up the budget.
+   * Allow four more turns before enforcing the cap. 0 disables both. */
+  maxTurns: number;
   /** Char budget for attaching changed files' current contents to finder
    * tasks — collapses the re-read round trips that dominate child wall time
    * (0 disables). A ceiling, not an entitlement: the task is capped at
@@ -108,15 +94,8 @@ export interface ReviewConfig {
   diffOnly: boolean;
   /** Assurance level (full default; fast skips verification + sheds lenses). */
   mode: ReviewMode;
-  /** fast mode's finder budgets. Tool calls (the load unit): 10 is enough to
-   * read the attached diff's neighbours and trace one or two callers — a
-   * mid-iteration pass wants candidates, not proof, which is the verifier's
-   * job and fast mode does not run. Turns (the latency unit — each is a full
-   * generation): a child still calling tools in its 6th turn is steered, so a
-   * fast finder answers by turn 7 — roughly 35s fixed cost plus 7 turns,
-   * against 15–30 turns for a full-mode finder that explores. 0 disables
-   * either; the fail-safe kills sit behind both (toolCallHardCap,
-   * turnHardCap). */
+  /** Fast mode bounds calls as well as turns. The first threshold reached
+   * triggers one steer; 0 disables the corresponding budget. */
   fastToolCalls: number;
   fastTurns: number;
 }
@@ -148,7 +127,7 @@ export function parseReviewConfig(env: NodeJS.ProcessEnv): ReviewConfig {
     verifyShards: clampInt(env.PI_REVIEW_VERIFY_SHARDS, 1, 1, 16),
     timeoutMs: clampInt(env.PI_REVIEW_TIMEOUT_MS, 20 * 60_000, 10_000, 6 * 60 * 60_000),
     idleTimeoutMs,
-    maxToolCalls: clampInt(env.PI_REVIEW_MAX_TOOL_CALLS, 25, 0, 500),
+    maxTurns: clampInt(env.PI_REVIEW_MAX_TURNS, 50, 0, 200),
     fastToolCalls: clampInt(env.PI_REVIEW_FAST_TOOL_CALLS, 10, 0, 500),
     fastTurns: clampInt(env.PI_REVIEW_FAST_TURNS, 6, 0, 200),
     model: env.PI_REVIEW_MODEL?.trim() || DEFAULT_REVIEW_MODEL,

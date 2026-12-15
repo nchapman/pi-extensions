@@ -28,7 +28,6 @@ export function tuneReviewConfig(env: NodeJS.ProcessEnv) {
     PI_REVIEW_MODEL: `yeti/${MODEL_ID}:off`,
     PI_REVIEW_STATE: "0",
     PI_REVIEW_VERIFY: verify ? "1" : "0",
-    PI_REVIEW_MAX_TOOL_CALLS: env.PI_REVIEW_MAX_TOOL_CALLS ?? "25",
     PI_REVIEW_CHUNK_CHARS: "400000",
   });
 }

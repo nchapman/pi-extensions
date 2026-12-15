@@ -53,6 +53,7 @@ import {
   fitTask,
   parseReviewConfig,
   parseVerdicts,
+  reviewChildLimits,
   runReview,
   verifyAgent,
   verifyTask,
@@ -251,9 +252,10 @@ describe("eval: review pipeline on code-review-bench", () => {
       const selected = fixtures.slice(start);
       const judgeModel = JUDGE_MODEL ?? config.model; // default: the finders' model
       const model = effectiveModel();
+      const { wrapUpAt, wrapUpTurns } = reviewChildLimits(config, "finder");
       console.log(
         `eval: ${selected.length} PRs, judge=${JUDGE ? "on" : "off"}, seed=${SEED}, model=${model}, judge model=${judgeModel ?? "(pi global default)"}\n` +
-          `      mode=${config.mode}, budgets: ${config.mode === "fast" ? `${config.fastToolCalls} calls / ${config.fastTurns} turns` : `${config.maxToolCalls} calls`} (wrap-up; kill behind)`,
+          `      mode=${config.mode}, wrap-up: calls=${wrapUpAt || "disabled"}, turns=${wrapUpTurns || "disabled"}`,
       );
 
       mkdirSync(RESULTS_DIR, { recursive: true });
@@ -391,10 +393,7 @@ describe("eval: review pipeline on code-review-bench", () => {
               // Attribution: the budgets are a variable across runs now (the
               // wrap-up point, the mode's budgets) — a run must say which it used.
               mode: config.mode,
-              budgets: {
-                toolCalls: config.mode === "fast" ? config.fastToolCalls : config.maxToolCalls,
-                turns: config.mode === "fast" ? config.fastTurns : 0,
-              },
+              budgets: { toolCalls: wrapUpAt, turns: wrapUpTurns },
               judgeModel: judgeModel ?? "(pi global default)",
               date: new Date().toISOString(),
             },
@@ -543,11 +542,7 @@ describe("eval: review pipeline on code-review-bench", () => {
           try {
             const run = await withStallRetry(
               { label: `verifier ${key}`, notify: (message) => console.log(`  [${key}] ${message}`) },
-              () =>
-                runChild(vAgent, task, verifyModel, {
-                  timeoutMs: config.timeoutMs,
-                  idleTimeoutMs: config.idleTimeoutMs,
-                }),
+              () => runChild(vAgent, task, verifyModel, reviewChildLimits(config, "verifier")),
             );
             if ("adopted" in run) throw new Error("verifier child was adopted, not run");
             verifyUsage = run.usage;
