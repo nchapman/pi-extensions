@@ -3017,6 +3017,25 @@ describe("registerSubagentTools", () => {
     expect(calls[0].includes("--model")).toBe(false);
   });
 
+  it("leaves thinking unset for an agent opting into the model default, unless the caller overrides it", async () => {
+    const calls: string[][] = [];
+    const { pi, tools } = makePi();
+    const dir = mkdtempSync(join(tmpdir(), "agents-"));
+    const model = "yeti/qwen4-35b-a3b";
+    writeFileSync(join(dir, "explore.md"), `---\nmodel: ${model}\nuseModelDefaultThinking: true\n---\nExplore.`);
+    registerSubagentTools(pi as never, dir, spawnReturning([jsonLine("done")], calls));
+    const task = { agent: "explore", task: "find it" };
+    await tools.get("subagent")!.execute("1", task);
+    await tools.get("subagents")!.execute("2", { tasks: [task] });
+    expect(calls).toHaveLength(2);
+    for (const args of calls) {
+      expect(args[args.indexOf("--model") + 1]).toBe(model);
+      expect(args).not.toContain("--thinking");
+    }
+    await tools.get("subagent")!.execute("3", { ...task, thinking: "high" });
+    expect(calls[2][calls[2].indexOf("--thinking") + 1]).toBe("high");
+  });
+
   it("children default to low thinking; param and agent file override it", async () => {
     const calls: string[][] = [];
     const { pi, tools } = makePi();
