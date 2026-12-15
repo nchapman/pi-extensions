@@ -1581,6 +1581,9 @@ export function runChild(
       // retry (attempt 2 stays abortable) and detaches only on the final
       // settle or on adoption (backgrounded children survive aborts).
       const cleanup = () => {
+        // The trace belongs to this attempt, including refusals and model
+        // fallbacks that never reach finishClose.
+        trace?.end();
         clearTimeout(timeout);
         clearInterval(watchdog);
         clearTimeout(adoptTimer);
@@ -1595,7 +1598,6 @@ export function runChild(
         fulfill: (run: ChildRun) => void,
         fail: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void,
       ) => {
-        trace?.end();
         // The child is gone; anything left in its group is a tool process it
         // outlived (a backgrounded command, a runaway search) and must not
         // outlive the run. Real processes only — fakes have no pid, and a

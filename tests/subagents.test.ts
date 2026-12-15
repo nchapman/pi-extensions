@@ -1975,6 +1975,39 @@ describe("child trace (PI_SUBAGENT_TRACE_DIR)", () => {
     }
   });
 
+  it("closes the refused attempt's trace before switching to the fallback", async () => {
+    const dir = scratch();
+    vi.stubEnv("PI_SUBAGENT_TRACE_DIR", dir);
+    try {
+      const first = fakeChild();
+      const backup = fakeChild();
+      const kids = [first, backup];
+      const promise = runChild(AGENT, "task", "yeti/missing", { timeoutMs: 5000, fallbackModel: "yeti/backup" }, () =>
+        kids.shift()!,
+      );
+      first.stdoutEmit(refusalLine("Model not found: yeti/missing"));
+      // Buffered stdout can still arrive after SIGKILL but before close.
+      first.stdoutEmit("late output\n");
+      first.close(null);
+      backup.stdoutEmit(`${jsonLine("done on backup")}\n`);
+      backup.close(0);
+      await promise;
+      const trace = (attempt: number) =>
+        readFileSync(
+          join(
+            dir,
+            readdirSync(dir).find((f) => f.includes(`-a${attempt}-`))!,
+          ),
+          "utf8",
+        );
+      expect(trace(1)).toContain("Model not found");
+      expect(trace(1)).not.toContain("late output");
+      expect(trace(2)).toContain("done on backup");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("a directory it cannot create disables the trace with one warning; the run is unaffected", async () => {
     const file = join(scratch(), "file");
     writeFileSync(file, "not a directory");

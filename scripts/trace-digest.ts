@@ -236,19 +236,26 @@ if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
     console.error("usage: trace-digest.ts <trace.jsonl | dir> [--width N]");
     process.exit(2);
   }
-  const files = statSync(target).isDirectory()
-    ? readdirSync(target)
-        .filter((f) => f.endsWith(".jsonl"))
-        .sort()
-        .map((f) => join(target, f))
-    : [target];
-  const sections = files.map((f) => {
-    const text = readFileSync(f, "utf8");
-    const records = parseTrace(text);
-    // Dropped lines must not pass for an empty run: say what was skipped.
-    const dropped = text.split("\n").filter(Boolean).length - records.length;
-    if (dropped > 0) console.error(`trace-digest: skipped ${dropped} malformed line(s) in ${f}`);
-    return renderDigest(digestTrace(records), width);
-  });
-  console.log(sections.join("\n\n"));
+  try {
+    const files = statSync(target).isDirectory()
+      ? readdirSync(target)
+          .filter((f) => f.endsWith(".jsonl"))
+          .sort()
+          .map((f) => join(target, f))
+      : [target];
+    const sections = files.map((f) => {
+      const text = readFileSync(f, "utf8");
+      const records = parseTrace(text);
+      // Dropped lines must not pass for an empty run: say what was skipped.
+      const dropped = text.split("\n").filter(Boolean).length - records.length;
+      if (dropped > 0) console.error(`trace-digest: skipped ${dropped} malformed line(s) in ${f}`);
+      return renderDigest(digestTrace(records), width);
+    });
+    console.log(sections.join("\n\n"));
+  } catch (error) {
+    // A missing or unreadable trace is a path error, not a parser crash.
+    if (!(error instanceof Error && "code" in error)) throw error;
+    console.error(`trace-digest: ${error.message}`);
+    process.exitCode = 2;
+  }
 }
