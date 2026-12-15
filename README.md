@@ -210,6 +210,10 @@ Investigate the remote host…
 - Child runs use the agent definition's `model` or inherit the parent session's model. A model the child cannot resolve doesn't fail the run: the failure is instant and token-free (pi exits before any inference), so the child retries once on a fallback — a pinned model falls back to the session's, a session-inherited one to pi's default — and the result is prefixed with `[model fallback: …]` naming the model that actually ran. Failures past resolution (provider down mid-run, auth, quota) still surface as errors.
 - `/review`'s `--model` / `--verify-model` and agent-file pins get the same fallback.
 
+### Transport
+
+Children run on pi's rpc transport: the task is a `prompt` command on stdin rather than a `-p` argument, so a task has no argv limit and the runner can steer a child near its budget. The reason it is the default is sturdier than either — the child reads stdin, so when the parent dies (killed, crashed, OOM-killed) the pipe closes and pi aborts, taking its running tools with it (measured: a child mid-tool and its `sleep` were gone within 4s of the parent being SIGKILLed). A `transport: "print"` child never reads stdin and cannot notice a dead parent; it runs on to completion with nobody consuming the result.
+
 ### Idle Watchdog
 
 Every child run is protected by an idle watchdog (`PI_SUBAGENT_IDLE_TIMEOUT_MS`, default 5m; `0` disables). It tracks LLM stream events: if a model request goes silent for longer than the window (e.g. hung connection or wedged stream), the child is terminated immediately. Tool executions (such as long compilation or test runs) suspend the watchdog.

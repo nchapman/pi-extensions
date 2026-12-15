@@ -1082,6 +1082,24 @@ describe("runChild", () => {
     expect(r.stats.toolCalls).toBe(2);
   });
 
+  it("runs rpc unless a caller names print: a child that never reads stdin cannot notice a dead parent", async () => {
+    // Measured with a real pi: a hard-killed parent's rpc child (and the tool
+    // it was running) were gone within 2s of stdin closing; a print child ran
+    // on with nobody consuming it.
+    const child = fakeChild();
+    const spawns: string[][] = [];
+    const promise = runChild(AGENT, "a task", undefined, { timeoutMs: 5000 }, (_c, args) => {
+      spawns.push(args);
+      return child;
+    });
+    expect(spawns[0].slice(0, 2)).toEqual(["--mode", "rpc"]);
+    expect(spawns[0]).not.toContain("-p");
+    expect(child.stdin.commands).toEqual([{ id: "prompt", type: "prompt", message: "a task" }]);
+    child.stdoutEmit(`${jsonLine("done")}\n`);
+    child.close(0);
+    expect((await promise).text).toBe("done");
+  });
+
   it("rpc: the task is a prompt command on stdin; agent_settled closes stdin and the exit finishes the run", async () => {
     const child = fakeChild();
     const spawns: Array<{ args: string[]; stdio: string[] }> = [];
@@ -1296,7 +1314,7 @@ describe("runChild", () => {
 
     const plain = fakeChild();
     const spawns: string[][] = [];
-    const p2 = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpAt: 0 }, (_c, args) => {
+    const p2 = runChild(AGENT, "task", undefined, { timeoutMs: 5000, wrapUpAt: 0, transport: "print" }, (_c, args) => {
       spawns.push(args);
       return plain;
     });

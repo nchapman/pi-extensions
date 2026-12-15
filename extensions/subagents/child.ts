@@ -4,10 +4,11 @@
  * bounded-concurrency driver for batch calls. The same event stream feeds a
  * bounded live-progress line exposed to `task` peek/check-in after adoption,
  * and a kill (timeout or stall) salvages the child's last partial text.
- * Two transports: print (the task as the `-p` argument, unreachable once
- * started) and rpc (the task on stdin, same events out, and a `steer` channel
- * so a child nearing its tool-call budget is told to wrap up and report
- * rather than killed and lost). */
+ * Two transports: rpc (default — the task on stdin, same events out, and a
+ * `steer` channel so a child nearing its tool-call budget is told to wrap up
+ * and report rather than killed and lost) and print (the task as the `-p`
+ * argument, unreachable once started, and blind to a dead parent: it never
+ * reads stdin, so nothing tells it the parent is gone). */
 
 import { spawn as nodeSpawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
@@ -375,12 +376,18 @@ export interface RunChildOptions {
    * nothing to salvage). The error carries `toolCallCap` (see isToolCapError)
    * and is not a stall: a retry would repeat the walk. 0/undefined disables. */
   maxToolCalls?: number;
-  /** Transport for the task. "print" (default): the task is the `-p` prompt
-   *  argument — one argv string under Linux's 128KB per-argument limit, and
-   *  no way to reach the child once it has started. "rpc": the task is a JSON
-   *  `prompt` command on stdin and events/responses return on stdout; no argv
-   *  limit, and the parent can steer the running child (`wrapUpAt`). Same exit
-   *  path: `agent_settled` closes stdin, pi exits, the close handler finishes. */
+  /** Transport for the task. "rpc" (default): the task is a JSON `prompt`
+   *  command on stdin and events/responses return on stdout; no argv limit,
+   *  and the parent can steer the running child (`wrapUpAt`). It is the
+   *  default for a reason that outranks both: the child reads stdin, so when
+   *  the parent dies — killed, crashed, OOM — the pipe closes and pi aborts,
+   *  taking its running tools with it (measured: a hard-killed parent's child
+   *  and its `sleep` were gone within 2s). "print": the task is the `-p`
+   *  prompt argument — one argv string under Linux's 128KB per-argument
+   *  limit, no way to reach the child once it has started, and no way for the
+   *  child to notice a dead parent; it runs on to completion with nobody
+   *  consuming the result. Same exit path either way: `agent_settled` closes
+   *  stdin, pi exits, the close handler finishes. */
   transport?: "print" | "rpc";
   /** Tool-call count at which to steer the child to stop exploring and report
    *  what it has, instead of losing everything to the `maxToolCalls` kill.
@@ -1051,11 +1058,12 @@ export function runChild(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const { onUpdate, signal } = options;
   const firstModel = model ?? agent.model;
-  // Steering needs the rpc transport; asking for it selects it.
+  // rpc unless a caller names print: steering needs it, and so does dying
+  // with the parent. Either steering option selects it regardless.
   const wrapUpAt = options.wrapUpAt ?? 0;
   const wrapUpTurns = options.wrapUpTurns ?? 0;
   const maxTurns = options.maxTurns ?? 0;
-  const rpc = options.transport === "rpc" || wrapUpAt > 0 || wrapUpTurns > 0;
+  const rpc = options.transport !== "print" || wrapUpAt > 0 || wrapUpTurns > 0;
   // -e pairs are resolved once so every attempt (and the exit-error hint)
   // sees the same set; env folding happened earlier, in effectiveAgent —
   // a definition concern, not a runner concern.
