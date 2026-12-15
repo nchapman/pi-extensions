@@ -1430,6 +1430,39 @@ describe("parseFindings", () => {
     expect(parseFindings("I found nothing to report.", "l")).toEqual([]);
     expect(parseFindings('```json\n{"not":"an array"}\n```', "l")).toEqual([]);
   });
+
+  it("keeps a finder's findings when a detail quotes a code fence", () => {
+    // Regression: a fence-matching regex ended the block at the ``` inside the
+    // string, so the truncated JSON failed and the whole finder read as empty.
+    const arr = [
+      {
+        file: "src/a.ts",
+        line: 3,
+        severity: "important",
+        title: "T",
+        detail: "wrap as\n```ts\nconst x = 1;\n```\nbefore use",
+      },
+    ];
+    expect(parseFindings(ok(arr), "l")).toHaveLength(1);
+  });
+
+  it("parses a bare array wrapped in prose, with no fences at all", () => {
+    const arr = [{ file: "src/a.ts", title: "T" }];
+    expect(parseFindings(`Here is my report:\n${JSON.stringify(arr)}\nThat is all.`, "l")).toHaveLength(1);
+  });
+
+  it("uses the outer array when a finding carries a nested array field", () => {
+    const arr = [
+      { file: "src/a.ts", title: "T", tags: ["x"] },
+      { file: "src/b.ts", title: "T2" },
+    ];
+    expect(parseFindings(ok(arr), "l")).toHaveLength(2);
+  });
+
+  it("ignores a bracket inside prose and still finds the array after it", () => {
+    const arr = [{ file: "src/a.ts", title: "T" }];
+    expect(parseFindings(`Lines [3-9] are suspect:\n${JSON.stringify(arr)}`, "l")).toHaveLength(1);
+  });
 });
 
 describe("mergeFindings", () => {
@@ -1532,6 +1565,12 @@ describe("verdicts", () => {
 
   it("treats a non-empty but invalid verdict array as a broken verifier", () => {
     expect(parseVerdicts('```json\n[{"id":1,"status":"confirmed"}]\n```')).toBeNull();
+  });
+
+  it("keeps verdicts when a reason quotes a code fence", () => {
+    const verdicts = [{ id: 1, verdict: "confirmed" as const, reason: "see\n```ts\nf();\n```\n" }];
+    const [parsed] = parseVerdicts("```json\n" + JSON.stringify(verdicts) + "\n```") ?? [];
+    expect(parsed).toMatchObject({ id: 1, verdict: "confirmed", reason: verdicts[0].reason.trim() }); // fields are trimmed
   });
 });
 

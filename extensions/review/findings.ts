@@ -23,18 +23,55 @@ export interface Finding {
   lenses: string[];
 }
 
-/** The last fenced ```json block that parses as an array; null otherwise. */
-function lastJsonArray(text: string): unknown[] | null {
-  const matches = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)];
-  for (let i = matches.length - 1; i >= 0; i--) {
+/** The last JSON array in `text` that has entries `accepts` can use, wherever
+ * it sits — fenced, bare, or wrapped in prose. A fence-matching regex used to
+ * do this and lost whole outputs without a sound: a ``` inside a finding's
+ * detail ended the block early and the truncated JSON failed, and a bare
+ * array never matched at all. This walks brackets with string and escape
+ * awareness instead. Candidates run from the end; a nested array (a field's
+ * value) parses first but yields nothing usable, so the search continues
+ * outward. When nothing is usable the rearmost parseable array is returned so
+ * callers still see a broken output as such rather than as an empty one. */
+function lastJsonArray(text: string, accepts: (entries: unknown[]) => boolean): unknown[] | null {
+  let fallback: unknown[] | null = null;
+  // The loop steps down by hand: lastIndexOf clamps a negative fromIndex to 0,
+  // so a "for" update of lastIndexOf("[", start - 1) never leaves start 0.
+  for (let start = text.lastIndexOf("["); start >= 0; start = start === 0 ? -1 : text.lastIndexOf("[", start - 1)) {
+    const end = matchingBracket(text, start);
+    if (end < 0) continue;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(matches[i][1].trim());
-      if (Array.isArray(parsed)) return parsed;
+      parsed = JSON.parse(text.slice(start, end + 1));
     } catch {
-      // keep looking
+      continue; // a "[" in prose or a string, not an array
+    }
+    if (!Array.isArray(parsed)) continue;
+    if (accepts(parsed)) return parsed;
+    fallback ??= parsed;
+  }
+  return fallback;
+}
+
+/** Index of the bracket closing the one at `start`, skipping string contents
+ * and escapes; -1 when the text ends first. */
+function matchingBracket(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "[" || ch === "{") depth++;
+    else if (ch === "]" || ch === "}") {
+      depth--;
+      if (depth === 0) return i;
     }
   }
-  return null;
+  return -1;
 }
 
 const SEVERITIES = new Set<Severity>(["critical", "important", "suggestion"]);
@@ -51,7 +88,9 @@ function boundedString(raw: unknown): string {
  * (no file, empty title) rather than failing the whole finder.
  */
 export function parseFindings(text: string, lens: string): Finding[] {
-  const arr = lastJsonArray(text);
+  const arr = lastJsonArray(text, (entries) =>
+    entries.some((e) => typeof e === "object" && e !== null && "file" in e && "title" in e),
+  );
   if (!arr) return [];
   const out: Finding[] = [];
   for (const raw of arr) {
@@ -144,7 +183,9 @@ export interface Verdict {
 
 /** Parse the verifier's verdicts; null when absent or unusable (fail open). */
 export function parseVerdicts(text: string): Verdict[] | null {
-  const arr = lastJsonArray(text);
+  const arr = lastJsonArray(text, (entries) =>
+    entries.some((e) => typeof e === "object" && e !== null && "verdict" in e && "id" in e),
+  );
   if (!arr) return null;
   const out: Verdict[] = [];
   for (const raw of arr) {
