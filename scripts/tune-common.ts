@@ -5,6 +5,7 @@
  *  which spawns real children — in the unit suite. */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseFindings } from "../extensions/review/findings";
 import { digestTrace, parseTrace } from "./trace-digest";
 
 /** A candidate: the model's base sampling and its `off` override (pi merges
@@ -83,17 +84,9 @@ export function findingsInTrace(records: ReturnType<typeof parseTrace>): number 
       buf = buf.slice(nl + 1);
     }
   }
-  const json =
-    last
-      .replace(/^[\s\S]*?```(?:json)?\s*/, "")
-      .replace(/```[\s\S]*$/, "")
-      .trim() || last.trim();
-  try {
-    const parsed = JSON.parse(json) as unknown;
-    return Array.isArray(parsed) ? parsed.length : 0;
-  } catch {
-    return 0;
-  }
+  // Let the production parser do what it does in the pipeline: the count a
+  // run reports and the count a finder wrote are then the same number.
+  return parseFindings(last, "trace").length;
 }
 
 export function loopStats(

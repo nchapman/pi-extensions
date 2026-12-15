@@ -10,7 +10,7 @@
  * rather than killed and lost). */
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { accessSync, constants, createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -272,14 +272,17 @@ function openTrace(
     mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const file = join(dir, `${stamp}-${agent.replace(/[^A-Za-z0-9._-]+/g, "_")}-a${attempt}-${pid ?? "nopid"}.jsonl`);
-    const stream = createWriteStream(file, { flags: "a" });
-    stream.on("error", (error) => console.error(`subagent trace: stopping (${error.message})`));
-    const record = (body: Record<string, unknown>) => stream.write(`${JSON.stringify({ t: Date.now(), ...body })}\n`);
+    // Synchronous on purpose: a tool that reads the trace the moment the run
+    // resolves (the sampling tuner) must see every record. A buffered stream
+    // was still flushing when that read happened, and the tuner measured the
+    // first 26s of a 70s run as the whole of it.
+    const fd = openSync(file, "a");
+    const record = (body: Record<string, unknown>) => writeSync(fd, `${JSON.stringify({ t: Date.now(), ...body })}\n`);
     record({ start: { agent, model: model ?? null, attempt, pid: pid ?? null, task } });
     return {
       write: (chunk) => record({ chunk }),
       command: (command) => record({ stdin: command }),
-      end: () => stream.end(),
+      end: () => closeSync(fd),
     };
   } catch (error) {
     console.error(

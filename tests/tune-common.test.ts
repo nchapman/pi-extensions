@@ -13,8 +13,14 @@ const recs = (chunks: string[]) => chunks.map((chunk) => ({ t: 0, chunk }));
 
 describe("findingsInTrace", () => {
   it("counts the final array whether fenced or bare, and takes the last text", () => {
-    expect(findingsInTrace(recs([`${assistant("[]")}\n${assistant('```json\n[{"a":1},{"a":2}]\n```')}\n`]))).toBe(2);
-    expect(findingsInTrace(recs([`${assistant('[{"a":1}]')}\n`]))).toBe(1);
+    const two = [
+      { file: "a.ts", title: "A" },
+      { file: "b.ts", title: "B" },
+    ];
+    expect(
+      findingsInTrace(recs([`${assistant("[]")}\n${assistant("```json\n" + JSON.stringify(two) + "\n```")}\n`])),
+    ).toBe(2);
+    expect(findingsInTrace(recs([`${assistant(JSON.stringify(two.slice(0, 1)))}\n`]))).toBe(1);
   });
 
   it("is 0 for no text, a non-array, or unparseable output", () => {
