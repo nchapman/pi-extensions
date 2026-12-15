@@ -47,6 +47,7 @@
     "bench:review-models": "vitest run --config scripts/bench-review-models.config.ts",
     "bench:review": "vitest run --config scripts/bench-review.config.ts",
     "eval:review": "vitest run --config scripts/eval-review.config.ts",
+    "trace:digest": "tsx scripts/trace-digest.ts",
     "check": "tsc --noEmit && vitest run",
     "check:format": "prettier --check extensions lib scripts tests",
     "format": "prettier --write extensions lib scripts tests",

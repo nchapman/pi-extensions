@@ -10,7 +10,7 @@
  * rather than killed and lost). */
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -235,6 +235,57 @@ export function killChildTree(child: ChildLike, signal: NodeJS.Signals): void {
     child.kill(signal);
   } catch {
     // already exited
+  }
+}
+
+/** `PI_SUBAGENT_TRACE_DIR`: when set, every child's run is transcribed there —
+ *  the raw stdout chunks runChild parses, plus each command written to stdin,
+ *  each record stamped with the parent's clock. Counts say a finder made 25
+ *  calls; the trace says which files it read, what it re-read, and where the
+ *  wrap-up steer landed. Opt-in because it is diagnostics: a stream write per
+ *  chunk is cheap, but nobody wants transcripts of every review by default. */
+export function resolveTraceDir(env: NodeJS.ProcessEnv): string | undefined {
+  return env.PI_SUBAGENT_TRACE_DIR?.trim() || undefined;
+}
+
+/** Per-attempt transcript sink; `end` flushes and closes. */
+export interface TraceSink {
+  write(chunk: string): void;
+  command(command: Record<string, unknown>): void;
+  end(): void;
+}
+
+/** Open `<dir>/<time>-<agent>-a<attempt>-<pid>.jsonl` and write its header.
+ *  Fail-open by design: tracing is diagnostic, so an unwritable directory
+ *  disables the trace for that child with one warning instead of failing the
+ *  run — the opposite trade-off from the run itself. */
+function openTrace(
+  dir: string | undefined,
+  agent: string,
+  model: string | undefined,
+  attempt: number,
+  task: string,
+  pid: number | undefined,
+): TraceSink | undefined {
+  if (!dir) return undefined;
+  try {
+    mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const file = join(dir, `${stamp}-${agent.replace(/[^A-Za-z0-9._-]+/g, "_")}-a${attempt}-${pid ?? "nopid"}.jsonl`);
+    const stream = createWriteStream(file, { flags: "a" });
+    stream.on("error", (error) => console.error(`subagent trace: stopping (${error.message})`));
+    const record = (body: Record<string, unknown>) => stream.write(`${JSON.stringify({ t: Date.now(), ...body })}\n`);
+    record({ start: { agent, model: model ?? null, attempt, pid: pid ?? null, task } });
+    return {
+      write: (chunk) => record({ chunk }),
+      command: (command) => record({ stdin: command }),
+      end: () => stream.end(),
+    };
+  } catch (error) {
+    console.error(
+      `subagent trace: disabled for "${agent}" (${error instanceof Error ? error.message : String(error)})`,
+    );
+    return undefined;
   }
 }
 
@@ -1093,9 +1144,12 @@ export function runChild(
         settle(() => rejectWith(error));
         return;
       }
+      const trace = openTrace(resolveTraceDir(process.env), agent.name, attemptModel, attempts, task, child.pid);
       if (rpc && stdin) {
         stdin.on("error", () => {});
-        stdin.write(`${JSON.stringify({ id: "prompt", type: "prompt", message: task })}\n`);
+        const prompt = { id: "prompt", type: "prompt", message: task };
+        trace?.command(prompt);
+        stdin.write(`${JSON.stringify(prompt)}\n`);
       }
       let stdoutBuf = "";
       let stderrBuf = "";
@@ -1229,9 +1283,9 @@ export function runChild(
               wrapUpSent = true;
               if (callsSpent) wrappedUpAt = wrapUpAt;
               if (turnsSpent) wrappedUpTurns = wrapUpTurns;
-              child.stdin?.write(
-                `${JSON.stringify({ type: "steer", message: options.wrapUpMessage ?? DEFAULT_WRAP_UP_MESSAGE })}\n`,
-              );
+              const steer = { type: "steer", message: options.wrapUpMessage ?? DEFAULT_WRAP_UP_MESSAGE };
+              trace?.command(steer);
+              child.stdin?.write(`${JSON.stringify(steer)}\n`);
             }
             // Past a hard cap the child is exploring, not working: kill on the
             // first call over it so the lens fails in seconds, not minutes.
@@ -1308,6 +1362,7 @@ export function runChild(
       };
 
       child.stdout.on("data", (chunk: Buffer) => {
+        trace?.write(chunk.toString());
         lastActivityAt = Date.now();
         progress.lastActivityAt = lastActivityAt;
         stdoutBuf += chunk.toString();
@@ -1476,6 +1531,7 @@ export function runChild(
         fulfill: (run: ChildRun) => void,
         fail: (error: Error & { usage?: ChildUsage; stats?: ChildStats }) => void,
       ) => {
+        trace?.end();
         // The child is gone; anything left in its group is a tool process it
         // outlived (a backgrounded command, a runaway search) and must not
         // outlive the run. Real processes only — fakes have no pid, and a
