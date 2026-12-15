@@ -2,7 +2,16 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { CURRENT_OFF, findingsInTrace, loopStats, scratchCatalog, summarize, SWEEP } from "../scripts/tune-common";
+import {
+  CURRENT_OFF,
+  findingsInTrace,
+  loopStats,
+  scratchCatalog,
+  summarize,
+  SWEEP,
+  tuneReviewConfig,
+  tuneReportPath,
+} from "../scripts/tune-common";
 
 const assistant = (text: string) =>
   JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } });
@@ -10,6 +19,20 @@ const tool = (id: string, args: unknown) =>
   JSON.stringify({ type: "tool_execution_start", toolCallId: id, toolName: "grep", args });
 const toolEnd = (id: string) => JSON.stringify({ type: "tool_execution_end", toolCallId: id, result: { content: [] } });
 const recs = (chunks: string[]) => chunks.map((chunk) => ({ t: 0, chunk }));
+
+describe("tuner verification", () => {
+  it("runs full mode when verification is requested even in a fast-mode shell", () => {
+    expect(tuneReviewConfig({ PI_REVIEW_MODE: "fast", TUNE_VERIFY: "1" })).toMatchObject({
+      mode: "full",
+      verify: true,
+    });
+    expect(tuneReviewConfig({ PI_REVIEW_MODE: "fast" })).toMatchObject({ mode: "fast", verify: false });
+  });
+
+  it("keeps reports separate when candidate names sanitize to the same filename", () => {
+    expect(tuneReportPath("log", "temp=0.3-r1", 0)).not.toEqual(tuneReportPath("log", "temp:0.3-r1", 1));
+  });
+});
 
 describe("findingsInTrace", () => {
   it("counts the final array whether fenced or bare, and takes the last text", () => {

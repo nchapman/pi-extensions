@@ -9,21 +9,25 @@
  *   npm run tune:sampling                                   # built-in sweep, 1 rep each
  *   TUNE_CONFIGS=cands.json TUNE_REPS=2 npm run tune:sampling
  *   TUNE_TARGET=HEAD~5..HEAD npm run tune:sampling
+ *   TUNE_VERIFY=1 TUNE_CONFIGS=cands.json npm run tune:sampling   # verify stage too; report written beside the log
  *
  * The user's models.json and gateway config are never written: children read
  * the scratch catalog through PI_CODING_AGENT_DIR. The winner gets copied into
  * openai-gateways.json by hand afterwards. Results append to .pi/review/tune/.
  * Candidates and statistics live in tune-common.ts (unit-tested there).
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "vitest";
-import { parseReviewArgs, parseReviewConfig, reviewDeps, runReview } from "../extensions/review";
+import { describe, it, onTestFinished } from "vitest";
+import { parseReviewArgs, reviewDeps, runReview } from "../extensions/review";
 import {
   findTrace,
   type ChildLoopStats,
   loopStats,
+  MODEL_ID,
+  tuneReportPath,
+  tuneReviewConfig,
   type SamplingCandidate,
   scratchCatalog,
   summarize,
@@ -31,7 +35,6 @@ import {
 } from "./tune-common";
 import { parseTrace } from "./trace-digest";
 
-const MODEL_ID = "qwen4-35b-a3b";
 const ROW =
   "| config | rep | self-stop | calls | maxRepeat | wasted% | findings | finder secs | cacheRead | findings total |\n" +
   "|---|---|---|---|---|---|---|---|---|---|";
@@ -51,31 +54,25 @@ describe("sampling tuner", () => {
       : SWEEP;
     const source = join(homedir(), ".pi", "agent", "models.json");
     const outDir = join(cwd, ".pi", "review", "tune");
-    const scratch = join(tmpdir(), `tune-agent-${process.pid}`);
     mkdirSync(outDir, { recursive: true });
-    mkdirSync(scratch, { recursive: true });
-    const logPath = join(outDir, `tune-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`);
+    // The catalog can contain credentials. Keep it private and remove only
+    // this run's directory, even when the review throws.
+    const scratch = mkdtempSync(join(tmpdir(), "tune-agent-"));
+    onTestFinished(() => rmSync(scratch, { recursive: true, force: true }));
+    const logBase = join(outDir, `tune-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+    const logPath = `${logBase}.md`;
     const lines: string[] = [`# sampling tune — ${target} — model yeti/${MODEL_ID}:off`, "", ROW];
     writeFileSync(logPath, `${lines.join("\n")}\n`);
 
-    for (const candidate of candidates) {
+    const config = tuneReviewConfig(process.env);
+    for (const [index, candidate] of candidates.entries()) {
       for (let rep = 1; rep <= reps; rep++) {
         const name = `${candidate.name}-r${rep}`;
         writeFileSync(join(scratch, "models.json"), `${JSON.stringify(scratchCatalog(candidate, source), null, 2)}\n`);
         const traceDir = join(outDir, "traces", name);
-        // Children inherit these: the scratch catalog, a transcript, and the
-        // tuned run's knobs. One chunk: every lens sees the same diff, so a
-        // config's numbers compare lens-for-lens.
-        Object.assign(process.env, {
-          PI_CODING_AGENT_DIR: scratch,
-          PI_SUBAGENT_TRACE_DIR: traceDir,
-          PI_REVIEW_MODEL: `yeti/${MODEL_ID}:off`,
-          PI_REVIEW_STATE: "0",
-          PI_REVIEW_VERIFY: "0",
-          PI_REVIEW_MAX_TOOL_CALLS: process.env.PI_REVIEW_MAX_TOOL_CALLS ?? "25",
-          PI_REVIEW_CHUNK_CHARS: "400000",
-        });
-        const config = parseReviewConfig(process.env);
+        // The child runner reads these paths from the environment.
+        process.env.PI_CODING_AGENT_DIR = scratch;
+        process.env.PI_SUBAGENT_TRACE_DIR = traceDir;
         const t0 = Date.now();
         console.error(`\n== ${name}: off=${JSON.stringify(candidate.off)}`);
         const notify = (message: string) => console.error(`  ${Math.round((Date.now() - t0) / 1000)}s ${message}`);
@@ -111,6 +108,13 @@ describe("sampling tuner", () => {
         console.log(`\n${ROW}\n${row}`);
         for (const c of children) console.log(`  ${fmt(c)}`);
         writeFileSync(logPath, `${lines.join("\n")}\n\n${children.map((c) => `- ${fmt(c)}`).join("\n")}\n`);
+        // The verifier fails open. Keep its full report, including any
+        // disclosures about unverified candidates, alongside the counts.
+        if (config.verify) {
+          const reportPath = tuneReportPath(logBase, name, index);
+          writeFileSync(reportPath, result.report);
+          console.error(`  review report: ${reportPath}`);
+        }
       }
     }
     delete process.env.PI_CODING_AGENT_DIR;

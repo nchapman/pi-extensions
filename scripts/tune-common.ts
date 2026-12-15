@@ -5,6 +5,7 @@
  *  which spawns real children — in the unit suite. */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseReviewConfig } from "../extensions/review/config";
 import { parseFindings } from "../extensions/review/findings";
 import { digestTrace, parseTrace } from "./trace-digest";
 
@@ -16,7 +17,26 @@ export interface SamplingCandidate {
   off: Record<string, number>;
 }
 
-const MODEL_ID = "qwen4-35b-a3b";
+export const MODEL_ID = "qwen4-35b-a3b";
+
+export function tuneReviewConfig(env: NodeJS.ProcessEnv) {
+  const verify = env.TUNE_VERIFY === "1";
+  return parseReviewConfig({
+    ...env,
+    // Fast mode skips the verifier regardless of PI_REVIEW_VERIFY.
+    PI_REVIEW_MODE: verify ? "full" : env.PI_REVIEW_MODE,
+    PI_REVIEW_MODEL: `yeti/${MODEL_ID}:off`,
+    PI_REVIEW_STATE: "0",
+    PI_REVIEW_VERIFY: verify ? "1" : "0",
+    PI_REVIEW_MAX_TOOL_CALLS: env.PI_REVIEW_MAX_TOOL_CALLS ?? "25",
+    PI_REVIEW_CHUNK_CHARS: "400000",
+  });
+}
+
+export function tuneReportPath(logBase: string, name: string, index: number): string {
+  return `${logBase}-${index + 1}-${name.replace(/[^a-zA-Z0-9._-]/g, "_")}-report.md`;
+}
+
 const BASE: Record<string, number> = {
   temperature: 1.0,
   top_p: 0.95,
