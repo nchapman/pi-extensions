@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import {
   BUILTIN_TOOLS,
   buildChildArgs,
   childModelPlan,
+  createTraceSink,
   DEFAULT_AGENT_MD,
   effectiveAgent,
   extractAssistantText,
@@ -43,6 +44,7 @@ import {
   resolveAgentDef,
   resolveChildModel,
   resolveChildThinking,
+  resolveTraceDir,
   isValidThinkingLevel,
   THINKING_LEVELS,
   runChild,
@@ -76,6 +78,7 @@ import {
   publishSharedTaskRegistry,
   type AdoptedHandle,
 } from "../lib/superbash";
+import { parseTrace } from "../scripts/trace-digest";
 
 /** Identity theme: strips styling so assertions see plain text. */
 const THEME = { fg: (_k: string, s: string) => s, bold: (s: string) => s } as never;
@@ -1899,6 +1902,119 @@ describe("runChild", () => {
     expect(spawns).toHaveLength(2);
     expect(run?.text.startsWith('[model fallback: "ghost/model-x" is unavailable')).toBe(true);
     expect(run?.text.endsWith("bg done")).toBe(true);
+  });
+});
+
+describe("child trace (PI_SUBAGENT_TRACE_DIR)", () => {
+  const scratch = () => mkdtempSync(join(tmpdir(), "pi-trace-"));
+
+  it("reads the knob: unset or blank disables, anything else is the directory", () => {
+    expect(resolveTraceDir({})).toBeUndefined();
+    expect(resolveTraceDir({ PI_SUBAGENT_TRACE_DIR: "  " })).toBeUndefined();
+    expect(resolveTraceDir({ PI_SUBAGENT_TRACE_DIR: " out/traces " })).toBe("out/traces");
+  });
+
+  it("transcribes an rpc run, and the file is complete the moment the run resolves", async () => {
+    const dir = join(scratch(), "runs");
+    vi.stubEnv("PI_SUBAGENT_TRACE_DIR", dir);
+    try {
+      const child = fakeChild();
+      const promise = runChild(
+        AGENT,
+        "trace me",
+        "yeti/qwen4-35b-a3b",
+        { timeoutMs: 5000, transport: "rpc" },
+        () => child,
+      );
+      child.stdoutEmit(`${jsonLine("done")}\n`);
+      child.stdoutEmit(settledLine());
+      await new Promise((r) => setImmediate(r));
+      child.close(0);
+      await promise;
+      // Read immediately: the digest tool and the sampling tuner do exactly
+      // this, and a buffered writer was still flushing when they did.
+      const files = readdirSync(dir);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/^[0-9TZ-]+-reviewer-a1-(?:\d+|nopid)\.jsonl$/); // stamp-agent-attempt-pid
+      const records = parseTrace(readFileSync(join(dir, files[0]), "utf8"));
+      const kinds = records.map((r) => ("start" in r ? "start" : "stdin" in r ? "stdin" : "chunk"));
+      expect(kinds[0]).toBe("start");
+      expect(kinds[1]).toBe("stdin");
+      expect(kinds.slice(-2)).toEqual(["chunk", "chunk"]);
+      expect(records[0].start).toMatchObject({
+        agent: "reviewer",
+        model: "yeti/qwen4-35b-a3b",
+        attempt: 1,
+        task: "trace me",
+      });
+      expect(records[1].stdin).toEqual({ id: "prompt", type: "prompt", message: "trace me" });
+      const stdout = records.flatMap((r) => (r.chunk === undefined ? [] : [r.chunk])).join("");
+      expect(stdout).toBe(`${jsonLine("done")}\n${settledLine()}`);
+      // A transcript holds the whole task and every tool result: owner-only.
+      expect(statSync(join(dir, files[0])).mode & 0o777).toBe(0o600);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("a directory it cannot create disables the trace with one warning; the run is unaffected", async () => {
+    const file = join(scratch(), "file");
+    writeFileSync(file, "not a directory");
+    vi.stubEnv("PI_SUBAGENT_TRACE_DIR", join(file, "runs"));
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const child = fakeChild();
+      const promise = runChild(AGENT, "task", undefined, { timeoutMs: 5000 }, () => child);
+      child.stdoutEmit(`${jsonLine("done")}\n`);
+      child.close(0);
+      expect((await promise).text).toBe("done");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toMatch(/^subagent trace: disabled for "reviewer" \(/);
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("an IO error mid-run closes the trace and warns once instead of throwing into the stdout handler", () => {
+    // The sink feeds off a stdout data handler: a disk that fills up mid-run
+    // must cost the transcript, not the host process.
+    const close = vi.fn();
+    const warn = vi.fn();
+    let writes = 0;
+    const sink = createTraceSink(
+      {
+        write: () => {
+          if (++writes > 1) throw new Error("ENOSPC: no space left on device");
+        },
+        close,
+        warn,
+      },
+      { start: { agent: "reviewer", model: null, attempt: 1 } },
+    );
+    expect(() => sink.write("more output")).not.toThrow();
+    sink.write("dropped");
+    sink.command({ type: "steer", message: "wrap up" });
+    expect(() => sink.end()).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/^subagent trace: disabled \(ENOSPC/);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("a close that fails at end() is reported, not thrown", () => {
+    const warn = vi.fn();
+    const sink = createTraceSink(
+      {
+        write: () => {},
+        close: () => {
+          throw new Error("EBADF: bad file descriptor");
+        },
+        warn,
+      },
+      { start: { agent: "a", model: null, attempt: 1 } },
+    );
+    expect(() => sink.end()).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 });
 

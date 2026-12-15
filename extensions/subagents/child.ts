@@ -145,12 +145,20 @@ export function resolveIdleTimeoutMs(options: Pick<RunChildOptions, "idleTimeout
  *  it is a runaway, not a slow build — measured: a verifier's `find` crawling
  *  `/` for 11+ minutes pinned the whole review while the idle watchdog, which
  *  exempts tool runs, looked on. Exported so tests and docs pin the contract. */
-export const DEFAULT_TOOL_TIMEOUT_MS = 5 * 60 * 1000;
+export const DEFAULT_TOOL_TIMEOUT_MS = 10 * 60 * 1000;
 
 /** `PI_SUBAGENT_TOOL_TIMEOUT_MS`: how long one tool execution may run before
  *  the child is written off. "0" disables (the sibling-knob convention);
  *  missing or unparseable keeps the default — a tool that never returns is
- *  the signal, so bad input fails toward detection, not away from it. */
+ *  the signal, so bad input fails toward detection, not away from it.
+ *
+ *  The default is a heuristic, not a threshold with a mechanism behind it:
+ *  children run extensionless, so nothing backgrounds a long command for them
+ *  (the parent's superbash does that at 5m — children never see it). A review
+ *  tool is read/grep/find and finishes in seconds; a test suite can legitimately
+ *  run for minutes, and killing one costs its lens after a wasted retry. 10m
+ *  leaves real suites room while still bounding a runaway search; the kill is
+ *  retried once, so the worst case for a true runaway is two windows. */
 export function parseToolTimeoutMs(env: NodeJS.ProcessEnv): number {
   const raw = env.PI_SUBAGENT_TOOL_TIMEOUT_MS?.trim();
   if (!raw) return DEFAULT_TOOL_TIMEOUT_MS;
@@ -255,10 +263,57 @@ export interface TraceSink {
   end(): void;
 }
 
+/** The IO behind a trace sink: one JSON line per record, a close, and where
+ *  to report that the trace gave up. Injected so the fail-open contract is
+ *  testable without a disk that fails on cue. */
+export interface TraceIo {
+  write(line: string): void;
+  close(): void;
+  warn(message: string): void;
+}
+
+/** A trace sink over `io`, opened with a `start` header. Fail-open: the sink
+ *  feeds off a stdout data handler, so an IO error must cost the transcript,
+ *  never the host — the first failure closes the trace and warns once, and
+ *  every later record (including `end`) is dropped. */
+export function createTraceSink(io: TraceIo, start: Record<string, unknown>): TraceSink {
+  let open = true;
+  const record = (body: Record<string, unknown>) => {
+    if (!open) return;
+    try {
+      io.write(`${JSON.stringify({ t: Date.now(), ...body })}\n`);
+    } catch (error) {
+      open = false;
+      try {
+        io.close();
+      } catch {
+        // already gone — nothing left to release
+      }
+      io.warn(`subagent trace: disabled (${error instanceof Error ? error.message : String(error)})`);
+    }
+  };
+  record({ start });
+  return {
+    write: (chunk) => record({ chunk }),
+    command: (command) => record({ stdin: command }),
+    end: () => {
+      if (!open) return;
+      open = false;
+      try {
+        io.close();
+      } catch (error) {
+        io.warn(`subagent trace: close failed (${error instanceof Error ? error.message : String(error)})`);
+      }
+    },
+  };
+}
+
 /** Open `<dir>/<time>-<agent>-a<attempt>-<pid>.jsonl` and write its header.
- *  Fail-open by design: tracing is diagnostic, so an unwritable directory
- *  disables the trace for that child with one warning instead of failing the
- *  run — the opposite trade-off from the run itself. */
+ *  Synchronous on purpose: a tool that reads the trace the moment the run
+ *  resolves (the sampling tuner) must see every record — a buffered stream was
+ *  still flushing when that read happened. Owner-only: the transcript holds
+ *  the whole task and every tool result. Unusable directory or file: undefined
+ *  with one warning, so diagnostics never fail a run. */
 function openTrace(
   dir: string | undefined,
   agent: string,
@@ -272,18 +327,11 @@ function openTrace(
     mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const file = join(dir, `${stamp}-${agent.replace(/[^A-Za-z0-9._-]+/g, "_")}-a${attempt}-${pid ?? "nopid"}.jsonl`);
-    // Synchronous on purpose: a tool that reads the trace the moment the run
-    // resolves (the sampling tuner) must see every record. A buffered stream
-    // was still flushing when that read happened, and the tuner measured the
-    // first 26s of a 70s run as the whole of it.
-    const fd = openSync(file, "a");
-    const record = (body: Record<string, unknown>) => writeSync(fd, `${JSON.stringify({ t: Date.now(), ...body })}\n`);
-    record({ start: { agent, model: model ?? null, attempt, pid: pid ?? null, task } });
-    return {
-      write: (chunk) => record({ chunk }),
-      command: (command) => record({ stdin: command }),
-      end: () => closeSync(fd),
-    };
+    const fd = openSync(file, "a", 0o600);
+    return createTraceSink(
+      { write: (line) => writeSync(fd, line), close: () => closeSync(fd), warn: (message) => console.error(message) },
+      { agent, model: model ?? null, attempt, pid: pid ?? null, task },
+    );
   } catch (error) {
     console.error(
       `subagent trace: disabled for "${agent}" (${error instanceof Error ? error.message : String(error)})`,
@@ -318,7 +366,7 @@ export interface RunChildOptions {
    *  backstop for a runaway search or a command that never exits, which the
    *  idle watchdog deliberately exempts. The error is retryable like a stall
    *  (see isStuckToolError): a second attempt usually picks another route.
-   *  Omitted reads PI_SUBAGENT_TOOL_TIMEOUT_MS (default 5 minutes); 0 = off. */
+   *  Omitted reads PI_SUBAGENT_TOOL_TIMEOUT_MS (default 10 minutes); 0 = off. */
   toolTimeoutMs?: number;
   /** Kill the child once it has started more than this many tool calls — the
    * budget backstop for an agent that explores without converging (measured:
@@ -751,6 +799,11 @@ export interface ChildRun {
    *  when the child produced no text: pi exits 0 after a failed request, so
    *  without this a text-less child is indistinguishable from a silent one. */
   error?: string;
+  /** The child produced no assistant text at all — `text` is a placeholder.
+   *  A caller that would read that text as an answer (a finder's "no findings")
+   *  must treat the run as failed; `error` names the cause when the provider
+   *  gave one. */
+  noText?: true;
   usage?: ChildUsage;
   stats: ChildStats;
 }
@@ -1549,6 +1602,7 @@ export function runChild(
         if (code === 0)
           fulfill({
             text: fallbackNote + (lastText || "(no output)"),
+            noText: lastText ? undefined : true,
             error: lastText ? undefined : lastError || undefined,
             usage: lastUsage,
             stats: childStats(),
