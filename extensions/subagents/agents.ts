@@ -197,7 +197,6 @@ export function agentFromText(text: string, fallbackName: string, opts: { truste
     toolsSpec: fm.tools,
     model: typeof fm.model === "string" && fm.model ? fm.model : undefined,
     thinking,
-    useModelDefaultThinking: fm.useModelDefaultThinking === true,
     extensions,
     trusted: opts.trusted === true || undefined,
   };

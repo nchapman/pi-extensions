@@ -15,8 +15,8 @@
  * (PI_SUBAGENT_IDLE_TIMEOUT_MS, on by default at 5 minutes) that kills a
  * child whose LLM request has gone silent — tool executions exempt, since
  * silence there is healthy work. Children run on the agent's pinned model or
- * inherit the session's; thinking defaults to low unless the agent opts into
- * the model default. Backgrounding uses the shared task registry
+ * inherit the session's. Thinking is left to pi unless the caller or agent
+ * specifies a level. Backgrounding uses the shared task registry
  * published by the `superbash` extension (resolved lazily via
  * `getSharedTaskRegistry()` so extension load order does not matter):
  * `background: true` (or PI_SUBAGENT_BG_AFTER_MS) hands the still-running
@@ -50,7 +50,6 @@ import {
   resolveAgentDef,
 } from "./agents";
 import {
-  DEFAULT_SUBAGENT_THINKING,
   THINKING_LEVELS,
   adoptSubagentTask,
   backgroundedNotice,
@@ -61,7 +60,6 @@ import {
   parseTimeoutMs,
   resolveCallTimeoutMs,
   childModelPlan,
-  resolveChildThinking,
   runChild,
   runWithLimit,
   sumUsages,
@@ -76,7 +74,7 @@ export * from "./render";
 const taskField = Type.String({ description: "The task to delegate, with full context" });
 const thinkingField = Type.Optional(
   Type.String({
-    description: `Thinking level (${THINKING_LEVELS.join("|")}) — adjust speed/quality on the fly: off for fast mechanical runs, high for hard ones. Defaults to the agent's setting, otherwise ${DEFAULT_SUBAGENT_THINKING}.`,
+    description: `Thinking level (${THINKING_LEVELS.join("|")}) — adjust speed/quality on the fly: off for fast mechanical runs, high for hard ones. Omit to use the agent's setting or pi's default.`,
   }),
 );
 const backgroundField = Type.Optional(
@@ -199,7 +197,7 @@ By default the call blocks until the subagent finishes — waiting on a tool cal
         idleTimeoutMs: parseIdleTimeoutMs(process.env),
         onUpdate,
         signal,
-        thinking: resolveChildThinking(params.thinking, agent.thinking, agent.useModelDefaultThinking),
+        thinking: params.thinking,
       };
       if (reg) {
         options.adoptAfterMs = params.background ? 0 : parseBgAfterMs(process.env);
@@ -314,7 +312,7 @@ By default the call blocks until every subagent finishes — waiting on a tool c
             timeoutMs: resolveCallTimeoutMs(t.timeout, timeoutMs),
             idleTimeoutMs,
             signal,
-            thinking: resolveChildThinking(t.thinking, agent.thinking, agent.useModelDefaultThinking),
+            thinking: t.thinking,
           };
           if (reg) {
             options.adoptAfterMs = t.background ? 0 : parseBgAfterMs(process.env);

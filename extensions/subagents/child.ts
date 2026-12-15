@@ -88,8 +88,6 @@ export interface AgentDef {
   toolsSpec?: unknown;
   model?: string;
   thinking?: string;
-  /** Omit --thinking instead of falling back to low when no level is specified. */
-  useModelDefaultThinking?: boolean;
   /** Sibling-extension names loaded into the child via `-e` despite
    * `--no-extensions` (pi honors explicit -e paths even with discovery off).
    * Empty/undefined = fully isolated child, the default: loading the
@@ -506,22 +504,6 @@ export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhig
 /** Check whether a given thinking string matches one of the recognized pi thinking levels. */
 export function isValidThinkingLevel(level: string): boolean {
   return (THINKING_LEVELS as readonly string[]).includes(level);
-}
-
-/** Default thinking for delegated runs: focused subagent tasks rarely need
- * more than low, and a floor beats both copying a parent that happens to be
- * on high (every child slow) and leaving pi's per-model default (often off).
- * Raise it per call or in the agent file when the work is hard. */
-export const DEFAULT_SUBAGENT_THINKING = "low";
-
-/** Explicit levels win. An agent can opt out of the low fallback so pi
- * receives no --thinking flag, just as it does for unpinned review runs. */
-export function resolveChildThinking(
-  param: string | undefined,
-  agentThinking: string | undefined,
-  useModelDefaultThinking = false,
-): string | undefined {
-  return param ?? agentThinking ?? (useModelDefaultThinking ? undefined : DEFAULT_SUBAGENT_THINKING);
 }
 
 /** Extension names are directory names of sibling extensions — one word of

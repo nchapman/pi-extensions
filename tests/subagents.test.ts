@@ -43,7 +43,6 @@ import {
   renderSubagentsCall,
   resolveAgentDef,
   resolveChildModel,
-  resolveChildThinking,
   resolveTraceDir,
   isValidThinkingLevel,
   THINKING_LEVELS,
@@ -443,7 +442,6 @@ describe("buildChildArgs", () => {
     const pinned = buildChildArgs({ ...AGENT, thinking: "high" }, "t", undefined, "off");
     expect(pinned[pinned.indexOf("--thinking") + 1]).toBe("off");
     expect(buildChildArgs(AGENT, "t")).not.toContain("--thinking");
-    expect(args[args.indexOf("--thinking") + 1]).toBe("high");
   });
 
   it("never connects MCP servers and keeps isolation flags", () => {
@@ -737,13 +735,7 @@ describe("resolveChildModel", () => {
     });
   });
 
-  describe("resolveChildThinking", () => {
-    it("prefers the call param, then the agent definition, then the low default", () => {
-      expect(resolveChildThinking("off", "high")).toBe("off");
-      expect(resolveChildThinking(undefined, "high")).toBe("high");
-      expect(resolveChildThinking(undefined, undefined)).toBe("low");
-    });
-
+  describe("isValidThinkingLevel", () => {
     it("validates against pi's closed set of levels", () => {
       for (const level of THINKING_LEVELS) expect(isValidThinkingLevel(level)).toBe(true);
       expect(isValidThinkingLevel("ultra")).toBe(false);
@@ -3017,12 +3009,12 @@ describe("registerSubagentTools", () => {
     expect(calls[0].includes("--model")).toBe(false);
   });
 
-  it("leaves thinking unset for an agent opting into the model default, unless the caller overrides it", async () => {
+  it("omits --thinking for a model-only agent in single and batch calls", async () => {
     const calls: string[][] = [];
     const { pi, tools } = makePi();
     const dir = mkdtempSync(join(tmpdir(), "agents-"));
     const model = "yeti/qwen4-35b-a3b";
-    writeFileSync(join(dir, "explore.md"), `---\nmodel: ${model}\nuseModelDefaultThinking: true\n---\nExplore.`);
+    writeFileSync(join(dir, "explore.md"), `---\nmodel: ${model}\n---\nExplore.`);
     registerSubagentTools(pi as never, dir, spawnReturning([jsonLine("done")], calls));
     const task = { agent: "explore", task: "find it" };
     await tools.get("subagent")!.execute("1", task);
@@ -3032,11 +3024,9 @@ describe("registerSubagentTools", () => {
       expect(args[args.indexOf("--model") + 1]).toBe(model);
       expect(args).not.toContain("--thinking");
     }
-    await tools.get("subagent")!.execute("3", { ...task, thinking: "high" });
-    expect(calls[2][calls[2].indexOf("--thinking") + 1]).toBe("high");
   });
 
-  it("children default to low thinking; param and agent file override it", async () => {
+  it("inherits the session model without copying its thinking level and honors per-call overrides", async () => {
     const calls: string[][] = [];
     const { pi, tools } = makePi();
     registerSubagentTools(
@@ -3045,9 +3035,8 @@ describe("registerSubagentTools", () => {
       spawnReturning([jsonLine("done")], calls),
     );
     const ctx = { model: { provider: "zai", id: "glm-5.3" }, thinkingLevel: "high" };
-    // An unpinned run floors at low even when the parent session is on high.
     await tools.get("subagent")!.execute("1", { task: "t" }, undefined, undefined, ctx);
-    expect(calls[0][calls[0].indexOf("--thinking") + 1]).toBe("low");
+    expect(calls[0]).not.toContain("--thinking");
 
     calls.length = 0;
     await tools.get("subagent")!.execute("1", { task: "t", thinking: "off" }, undefined, undefined, ctx);
@@ -3058,7 +3047,7 @@ describe("registerSubagentTools", () => {
       .get("subagents")!
       .execute("1", { tasks: [{ task: "a", thinking: "high" }, { task: "b" }] }, undefined, undefined, ctx);
     expect(calls[0][calls[0].indexOf("--thinking") + 1]).toBe("high");
-    expect(calls[1][calls[1].indexOf("--thinking") + 1]).toBe("low");
+    expect(calls[1]).not.toContain("--thinking");
   });
 
   it("rejects an unknown thinking level with a clear error", async () => {
