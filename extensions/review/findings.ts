@@ -34,9 +34,17 @@ export interface Finding {
  * callers still see a broken output as such rather than as an empty one. */
 function lastJsonArray(text: string, accepts: (entries: unknown[]) => boolean): unknown[] | null {
   let fallback: unknown[] | null = null;
+  // Each candidate costs a walk over the rest of the text, and child output is
+  // untrusted: a message that strews "[" through a hundred KB of prose must
+  // not turn parsing into a quadratic stall. A real array carries a handful of
+  // nested ones; past this many candidates there is none worth finding.
+  let candidates = MAX_ARRAY_CANDIDATES;
   // The loop steps down by hand: lastIndexOf clamps a negative fromIndex to 0,
   // so a "for" update of lastIndexOf("[", start - 1) never leaves start 0.
   for (let start = text.lastIndexOf("["); start >= 0; start = start === 0 ? -1 : text.lastIndexOf("[", start - 1)) {
+    // Counted before anything else: a bracket in prose costs the same walk as
+    // an array does, and prose is the common case.
+    if (candidates-- === 0) return fallback;
     const end = matchingBracket(text, start);
     if (end < 0) continue;
     let parsed: unknown;
@@ -51,6 +59,8 @@ function lastJsonArray(text: string, accepts: (entries: unknown[]) => boolean): 
   }
   return fallback;
 }
+
+const MAX_ARRAY_CANDIDATES = 500;
 
 /** Index of the bracket closing the one at `start`, skipping string contents
  * and escapes; -1 when the text ends first. */

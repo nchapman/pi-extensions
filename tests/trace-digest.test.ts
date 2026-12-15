@@ -25,6 +25,17 @@ describe("summarizeArgs", () => {
   });
 });
 
+describe("parseTrace", () => {
+  it("drops a line the writer did not finish instead of aborting the digest", () => {
+    const text = [
+      JSON.stringify({ t: 0, start: { agent: "a", model: "m", attempt: 1 } }),
+      JSON.stringify({ t: 1, chunk: "{}\n" }),
+      '{"t":2,"chunk":"{"trun', // the host died mid-write
+    ].join("\n");
+    expect(parseTrace(text)).toHaveLength(2);
+  });
+});
+
 describe("digestTrace", () => {
   const T0 = 1_000_000;
   const records = parseTrace(

@@ -176,11 +176,19 @@ export function digestTrace(records: TraceRecord[]): TraceDigest {
   };
 }
 
+/** Every well-formed record. A line cut short — the host died mid-write — is
+ *  dropped rather than aborting the digest of a whole directory. */
 export function parseTrace(text: string): TraceRecord[] {
-  return text
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as TraceRecord);
+  const out: TraceRecord[] = [];
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    try {
+      out.push(JSON.parse(line) as TraceRecord);
+    } catch {
+      // truncated tail
+    }
+  }
+  return out;
 }
 
 const secs = (t: number, t0: number) => `${((t - t0) / 1000).toFixed(1)}s`;
@@ -234,6 +242,13 @@ if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
         .sort()
         .map((f) => join(target, f))
     : [target];
-  const sections = files.map((f) => renderDigest(digestTrace(parseTrace(readFileSync(f, "utf8"))), width));
+  const sections = files.map((f) => {
+    const text = readFileSync(f, "utf8");
+    const records = parseTrace(text);
+    // Dropped lines must not pass for an empty run: say what was skipped.
+    const dropped = text.split("\n").filter(Boolean).length - records.length;
+    if (dropped > 0) console.error(`trace-digest: skipped ${dropped} malformed line(s) in ${f}`);
+    return renderDigest(digestTrace(records), width);
+  });
   console.log(sections.join("\n\n"));
 }

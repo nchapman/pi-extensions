@@ -213,6 +213,7 @@ export function failureKind(message: string): string {
   if (/tool-call budget/.test(message)) return "tool-call cap";
   if (/turn budget/.test(message)) return "turn cap";
   if (/stalled/.test(message)) return "stalled";
+  if (/stuck: tool/.test(message)) return "stuck tool";
   if (/timed out/.test(message)) return "timeout";
   const exit = /exited with code (-?\d+)/.exec(message);
   if (exit) return `exit ${exit[1]}`;
@@ -911,6 +912,38 @@ export function trackedSpawn(inner: SpawnFn): { spawnFn: SpawnFn; killAll: () =>
   };
 }
 
+/** A fulfilled child run that produced no text. pi exits 0 after a failed
+ *  request, so a dead one arrives as "(no output)" — with the provider's error
+ *  on `error` when it gave one; parsing that text would read as a clean
+ *  "0 findings" with the lens marked covered. Thrown instead, so the stage
+ *  fails and retries once — a failed request is usually transient — with the
+ *  run's spend attached. */
+export function noOutputError(run: ChildRun): Error & { noOutput: true; usage?: ChildUsage } {
+  // Callers name the child; the message stays bare so it reads once.
+  const cause = run.error ?? "the child exited without a final message";
+  return Object.assign(new Error(`produced no output: ${cause}`), {
+    noOutput: true as const,
+    reason: cause,
+    // The attempt's own counters and spend, as the stall and stuck-tool errors
+    // carry theirs, so a retried run's row reads "×2" and credits both runs.
+    usage: run.usage,
+    stats: run.stats,
+  });
+}
+
+export function isNoOutputError(reason: unknown): boolean {
+  return reason instanceof Error && (reason as Error & { noOutput?: boolean }).noOutput === true;
+}
+
+/** Reads a fulfilled run that carried no text as the failure it is. */
+function failWithoutText(_label: string): (run: ChildRun) => ChildRun {
+  // `label` is the retry note's, not the error's.
+  return (run) => {
+    if (!("adopted" in run) && run.noText) throw noOutputError(run);
+    return run;
+  };
+}
+
 /** Run a child, retrying exactly once when it stalls. A silent child is the
  * one transient failure worth a re-attempt — the request died mid-run, and a
  * fresh child simply re-does the work; every other error surfaces as-is.
@@ -933,7 +966,7 @@ export async function withStallRetry(
       return retried ? { ...result, usage, stats: { ...result.stats, attempts: result.stats.attempts + 1 } } : result;
     } catch (err) {
       // A cancelled review must not spawn retries; other errors are not stalls.
-      const retryable = isStalledError(err) || isStuckToolError(err);
+      const retryable = isStalledError(err) || isStuckToolError(err) || isNoOutputError(err);
       if (attempt >= 2 || !retryable || opts.signal?.aborted) {
         // Earlier stalled attempts still spent tokens; their usage rides the
         // terminal error so callers crediting r.reason.usage see every child.
@@ -948,10 +981,13 @@ export async function withStallRetry(
       // A stuck tool (a search over `/`, a command that never exits) gets
       // its own line: "no output from the model" would send the reader after
       // the provider when the child was the one not letting go.
+      const reason = (err as { reason?: string }).reason ?? "";
       opts.notify(
         isStuckToolError(err)
           ? `${opts.label} stuck in one tool call (runaway search or command) — retrying, attempt 2 of 2`
-          : `${opts.label} stalled (no output from the model, likely a dead request) — retrying, attempt 2 of 2`,
+          : isNoOutputError(err)
+            ? `${opts.label} produced no output${reason ? ` (${reason})` : ""} — retrying, attempt 2 of 2`
+            : `${opts.label} stalled (no output from the model, likely a dead request) — retrying, attempt 2 of 2`,
         "warning",
       );
     }
@@ -1315,7 +1351,7 @@ export async function runReview(opts: {
             fallbackModel: plan.fallbackModel,
           },
           deps.spawnFn,
-        ),
+        ).then(failWithoutText(label)),
       ).then(
         (r) => {
           const outcome = "adopted" in r ? "backgrounded" : `${parseFindings(r.text, run.lens).length} finding(s)`;
@@ -1438,7 +1474,7 @@ export async function runReview(opts: {
             fallbackModel: vPlan.fallbackModel,
           },
           deps.spawnFn,
-        ),
+        ).then(failWithoutText(label)),
       );
     // A verifier that judged some but not all candidates must not read as
     // having verified all of them: the un-verdicted ones stay (fail-open) and

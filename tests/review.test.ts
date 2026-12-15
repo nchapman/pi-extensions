@@ -233,6 +233,32 @@ function childWithMessage(text: string, exitCode = 0): ChildLike {
   return child as unknown as ChildLike;
 }
 
+/** A child that says nothing at all and exits 0 — no text, no error, no code. */
+function muteChild(): ChildLike {
+  const child = new EE() as unknown as { stdout: EE } & EventEmitter;
+  (child as unknown as { stdout: EE; stderr: EE }).stdout = new EE();
+  (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
+  queueMicrotask(() => child.emit("close", 0));
+  return child as unknown as ChildLike;
+}
+
+/** A child whose last message is a provider error and that still exits 0 — pi's
+ * shape after a failed request: no text, no nonzero code, only `errorMessage`. */
+function failedRequestChild(reason: string): ChildLike {
+  const child = new EE() as unknown as { stdout: EE } & EventEmitter;
+  (child as unknown as { stdout: EE; stderr: EE }).stdout = new EE();
+  (child as unknown as { stdout: EE; stderr: EE }).stderr = new EE();
+  const line = JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: reason, content: [] },
+  });
+  queueMicrotask(() => {
+    (child as unknown as { stdout: EE }).stdout.emit("data", Buffer.from(`${line}\n`));
+    child.emit("close", 0);
+  });
+  return child as unknown as ChildLike;
+}
+
 /** A child that never emits stdout and exits only when killed — the shape of a
  * dead LLM request, for exercising the idle watchdog end to end. */
 function silentChild(): ChildLike {
@@ -857,7 +883,7 @@ describe("review mode config", () => {
     expect(parseReviewArgs("--mode thorough").mode).toBe("full"); // the former name reads as full
     expect(parseReviewArgs("tree --fast").mode).toBe("fast");
     expect(parseReviewArgs("--mode bogus")).toMatchObject({
-      error: expect.stringContaining("--mode must be full or fast"),
+      error: expect.stringContaining("--mode must be full (or thorough) or fast"),
     });
     expect(parseReviewArgs("--mode")).toMatchObject({ error: expect.stringContaining("--mode requires a mode") });
   });
@@ -1457,6 +1483,22 @@ describe("parseFindings", () => {
       { file: "src/b.ts", title: "T2" },
     ];
     expect(parseFindings(ok(arr), "l")).toHaveLength(2);
+  });
+
+  it("stays bounded on output that strews brackets through a large message", () => {
+    // Child output is untrusted: every "[" is a candidate for a full scan.
+    // Prose brackets — none of them JSON — are the worst case: an earlier
+    // version only counted the ones that parsed, which is not a bound.
+    const noise = "see a[see also b] and c[ref]; ".repeat(4_000); // 8k brackets, no array
+    expect(parseFindings(noise, "l")).toEqual([]);
+    const arr = [{ file: "src/a.ts", title: "T" }];
+    expect(parseFindings(`${noise}${JSON.stringify(arr)}`, "l")).toHaveLength(1);
+  });
+
+  it("labels a stuck-tool kill in the child runs table", () => {
+    expect(
+      failureKind('Subagent "x" stuck: tool "find" ran for 300s without finishing (runaway search or command)'),
+    ).toBe("stuck tool");
   });
 
   it("ignores a bracket inside prose and still finds the array after it", () => {
@@ -3674,6 +3716,88 @@ describe("runReview", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("reads a text-less finder that exits 0 after a failed request as a failure, not as 0 findings", async () => {
+    // pi exits 0 after a failed request, so the run fulfills with no text and
+    // the provider's error attached. Parsing "(no output)" used to yield a
+    // clean "0 findings" with the lens marked covered.
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const spawn = spawnRouting((task) =>
+      task.includes("Correctness and logic") ? failedRequestChild("502 bad gateway") : childWithMessage("[]"),
+    );
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ verify: false }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(result.coverage.errors).toEqual(["finder correctness/0: produced no output: 502 bad gateway"]);
+    expect(summarizeForTool(result)).toContain("lens not covered: correctness/0");
+    expect(result.childRuns.find((c) => c.label === "correctness/0")).toMatchObject({
+      status: "error",
+      error: "produced no output: 502 bad gateway",
+      attempts: 2, // one retry: a failed request is usually transient
+    });
+  });
+
+  it("reads a child that exits 0 without ever speaking as a failure too", async () => {
+    // No provider error to point at, but "(no output)" is still not "no findings".
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    const spawn = spawnRouting((task) =>
+      task.includes("Correctness and logic") ? muteChild() : childWithMessage("[]"),
+    );
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ verify: false }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn }) as never,
+    });
+    expect(result.coverage.errors).toEqual([
+      "finder correctness/0: produced no output: the child exited without a final message",
+    ]);
+  });
+
+  it("retries a finder whose request died, and says why", async () => {
+    const git = gitFor([
+      { match: (a) => a[0] === "rev-parse", result: { code: 0, stdout: "/repo\n", stderr: "" } },
+      {
+        match: (a) => a[0] === "diff" && a[a.length - 1] === "HEAD",
+        result: { code: 0, stdout: SAMPLE_DIFF, stderr: "" },
+      },
+      { match: (a) => a[0] === "ls-files", result: { code: 0, stdout: "", stderr: "" } },
+    ]);
+    let correctnessAttempts = 0;
+    const spawn = spawnRouting((task) => {
+      if (task.includes("Correctness and logic") && correctnessAttempts++ === 0) {
+        return failedRequestChild("502 bad gateway");
+      }
+      return childWithMessage("[]");
+    });
+    const notes: string[] = [];
+    const result = await runReview({
+      cwd: "/repo",
+      config: CONFIG({ verify: false }),
+      target: { kind: "uncommitted" },
+      deps: emptyDeps({ git, spawnFn: spawn, notify: (m: string) => notes.push(m) }) as never,
+    });
+    expect(result.coverage.errors).toEqual([]);
+    expect(result.childRuns.find((c) => c.label === "correctness/0")?.attempts).toBe(2);
+    expect(notes.some((n) => n.includes("produced no output (502 bad gateway)") && n.includes("retrying"))).toBe(true);
   });
 
   it("discloses a twice-stalled finder as a coverage gap instead of hanging", async () => {

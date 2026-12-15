@@ -300,7 +300,7 @@ export function parseReviewArgs(args: string): ParsedArgs {
       else if (flag[1] === "--mode") {
         const m = value.toLowerCase();
         if (m !== "full" && m !== "thorough" && m !== "fast") {
-          error = "--mode must be full or fast";
+          error = "--mode must be full (or thorough) or fast";
           break;
         }
         mode = m === "fast" ? "fast" : "full";
