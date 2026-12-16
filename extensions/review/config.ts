@@ -13,8 +13,8 @@ import path from "node:path";
 // Config
 // ---------------------------------------------------------------------------
 
-/** Muse's lowest supported level on OpenCode Go is minimal, not off. */
-export const DEFAULT_REVIEW_MODEL = "opencode-go/muse-spark-1.3-contributor:minimal";
+/** OpenCode Go retired Muse Spark 1.3 in favor of Ember 1.1. */
+export const DEFAULT_REVIEW_MODEL = "opencode-go/muse-ember-1.1:minimal";
 
 /** Review assurance level. `full` (default; `thorough` is accepted as its
  * former name) is the full four-lens find → adversarial verify → report

@@ -746,7 +746,7 @@ describe("parseReviewConfig", () => {
     expect(c.maxChildren).toBe(8);
     expect(c.concurrency).toBe(4); // a slot claim on a shared endpoint, not a speed knob (bench: flat 2–4/replica)
     expect(c.verifyShards).toBe(1); // one verifier: sharding is opt-in
-    expect(c.model).toBe("opencode-go/muse-spark-1.3-contributor:minimal");
+    expect(c.model).toBe("opencode-go/muse-ember-1.1:minimal");
     expect(c.checkCmd).toBe("");
     expect(c.persist).toBe(true);
     expect(c.idleTimeoutMs).toBe(5 * 60_000);
@@ -3476,7 +3476,7 @@ describe("runReview", () => {
     expect(argss).toHaveLength(4);
     for (const args of argss) {
       expect(args.slice(0, 2)).toEqual(["--mode", "rpc"]);
-      expect(args[args.indexOf("--model") + 1]).toBe("opencode-go/muse-spark-1.3-contributor:minimal");
+      expect(args[args.indexOf("--model") + 1]).toBe("opencode-go/muse-ember-1.1:minimal");
       expect(args).not.toContain("-p");
       expect(args).not.toContain("--");
     }
@@ -4261,7 +4261,7 @@ describe("runReview", () => {
       deps: emptyDeps({ spawnFn: spawn }) as never,
     });
     expect(result.childRuns.find((c) => c.role === "verifier")).toMatchObject({
-      model: "opencode-go/muse-spark-1.3-contributor:minimal",
+      model: "opencode-go/muse-ember-1.1:minimal",
       status: "error",
       wrappedUpTurns: 50,
       turns: 55,
